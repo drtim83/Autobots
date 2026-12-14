@@ -83,39 +83,55 @@ export function LibraryStudioPage() {
     arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v];
 
   const handleSkillFile = async (f: File) => {
-    const prev = await api.previewImportSkill(f);
-    setSkillPreview(prev);
-    setNotice('');
+    try {
+      const prev = await api.previewImportSkill(f);
+      setSkillPreview(prev);
+      setNotice('');
+    } catch (err) {
+      setNotice(`Skill import preview failed: ${err}`);
+    }
   };
 
   const handleToolFile = async (f: File) => {
-    const prev = await api.previewImportTool(f);
-    setToolPreview(prev);
-    setNotice('');
+    try {
+      const prev = await api.previewImportTool(f);
+      setToolPreview(prev);
+      setNotice('');
+    } catch (err) {
+      setNotice(`Tool import preview failed: ${err}`);
+    }
   };
 
   const handleConfirmSkillImport = async () => {
     if (!skillPreview) return;
-    await api.confirmImportSkill({
-      slug: skillPreview.slug,
-      content: skillPreview.content,
-      assign_bots: importAssignBots,
-    });
-    setSkillPreview(null);
-    setNotice('Custom skill imported locally!');
-    await load();
+    try {
+      await api.confirmImportSkill({
+        slug: skillPreview.slug,
+        content: skillPreview.content,
+        assign_bots: importAssignBots,
+      });
+      setSkillPreview(null);
+      setNotice('Custom skill imported locally!');
+      await load();
+    } catch (err) {
+      setNotice(`Skill import failed: ${err}`);
+    }
   };
 
   const handleConfirmToolImport = async () => {
     if (!toolPreview) return;
-    await api.confirmImportTool({
-      tool_name: toolPreview.tool_name,
-      source_code: toolPreview.source_code,
-      assign_bots: importAssignBots,
-    });
-    setToolPreview(null);
-    setNotice('Custom Python tool imported locally!');
-    await load();
+    try {
+      await api.confirmImportTool({
+        tool_name: toolPreview.tool_name,
+        source_code: toolPreview.source_code,
+        assign_bots: importAssignBots,
+      });
+      setToolPreview(null);
+      setNotice('Custom Python tool imported locally!');
+      await load();
+    } catch (err) {
+      setNotice(`Tool import failed: ${err}`);
+    }
   };
 
   const handleDraftSkillAi = async () => {
@@ -138,21 +154,25 @@ export function LibraryStudioPage() {
 
   const handleSaveGuidedSkill = async () => {
     if (!skName.trim() || !skDesc.trim()) return;
-    await api.createGuidedSkill({
-      name: skName.trim(),
-      description: skDesc.trim(),
-      triggers: skTriggers,
-      recommended_tools: skTools,
-      steps: skSteps,
-      examples: skExamples,
-      assign_bots: skAssignBots,
-    });
-    setNotice(`Created custom skill "${skName}"!`);
-    setTab('library');
-    await load();
+    try {
+      await api.createGuidedSkill({
+        name: skName.trim(),
+        description: skDesc.trim(),
+        triggers: skTriggers,
+        recommended_tools: skTools,
+        steps: skSteps,
+        examples: skExamples,
+        assign_bots: skAssignBots,
+      });
+      setNotice(`Created custom skill "${skName}"!`);
+      setTab('library');
+      await load();
+    } catch (err) {
+      setNotice(`Failed to save skill: ${err}`);
+    }
   };
 
-  const handleGenerateToolPreview = async () => {
+  const handleGenerateToolPreview = async (): Promise<string> => {
     const res = await api.generateTool({
       name: tlName,
       description: tlDesc,
@@ -166,13 +186,13 @@ export function LibraryStudioPage() {
     });
     setTlGeneratedCode(res.source_code);
     setTlDryRunOut(null);
+    return res.source_code;
   };
 
   const handleDryRun = async () => {
-    if (!tlGeneratedCode) await handleGenerateToolPreview();
-    const code = tlGeneratedCode;
-    if (!code) return;
     try {
+      const code = tlGeneratedCode || (await handleGenerateToolPreview());
+      if (!code) return;
       const parsed = JSON.parse(tlTestArgsJson || '{}');
       const res = await api.dryRunTool(code, parsed);
       setTlDryRunOut(res.ok ? `PASS:\n${res.output}` : `FAIL:\n${res.error || res.output}`);
@@ -183,14 +203,18 @@ export function LibraryStudioPage() {
 
   const handleSaveGuidedTool = async () => {
     if (!tlGeneratedCode) return;
-    await api.confirmImportTool({
-      tool_name: tlName,
-      source_code: tlGeneratedCode,
-      assign_bots: tlAssignBots,
-    });
-    setNotice(`Saved custom tool "${tlName}"!`);
-    setTab('library');
-    await load();
+    try {
+      await api.confirmImportTool({
+        tool_name: tlName,
+        source_code: tlGeneratedCode,
+        assign_bots: tlAssignBots,
+      });
+      setNotice(`Saved custom tool "${tlName}"!`);
+      setTab('library');
+      await load();
+    } catch (err) {
+      setNotice(`Failed to save tool: ${err}`);
+    }
   };
 
   return (

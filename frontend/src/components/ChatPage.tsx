@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Send, ShieldAlert, Check, X, Terminal } from 'lucide-react';
+import { Send, ShieldAlert, Check, X, Terminal, RotateCcw } from 'lucide-react';
 import { api } from '../api';
 import type { ApprovalItem, Bot } from '../types';
 
@@ -19,10 +19,37 @@ export function ChatPage({ approvals, onRefreshApprovals }: { approvals: Approva
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
 
+  const loadRecentSession = async (targetBotId: string) => {
+    try {
+      const sRes = await api.listSessions(targetBotId);
+      const latest = sRes.sessions.find((s) => s.channel === 'web') || sRes.sessions[0];
+      if (latest?.id) {
+        setSessionId(latest.id);
+        const mRes = await api.listMessages(latest.id);
+        setMessages(
+          mRes.messages.map((m) => ({
+            role: String(m.role || 'assistant'),
+            content: String(m.content || ''),
+            model_used: m.model_used ? String(m.model_used) : undefined,
+            tool_calls: (m.tool_calls as ChatMsg['tool_calls']) || [],
+          })),
+        );
+      } else {
+        setSessionId(undefined);
+        setMessages([]);
+      }
+    } catch {
+      setSessionId(undefined);
+      setMessages([]);
+    }
+  };
+
   useEffect(() => {
     api.listBots().then((r) => {
       setBots(r.bots);
-      if (r.bots.length && !r.bots.some((b) => b.id === botId)) setBotId(r.bots[0].id);
+      const initial = r.bots.some((b) => b.id === botId) ? botId : r.bots[0]?.id || 'optimus';
+      setBotId(initial);
+      loadRecentSession(initial);
     });
   }, []);
 
@@ -62,9 +89,9 @@ export function ChatPage({ approvals, onRefreshApprovals }: { approvals: Approva
           <select
             value={botId}
             onChange={(e) => {
-              setBotId(e.target.value);
-              setSessionId(undefined);
-              setMessages([]);
+              const next = e.target.value;
+              setBotId(next);
+              loadRecentSession(next);
             }}
             className="rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-sm text-white"
           >
@@ -84,6 +111,16 @@ export function ChatPage({ approvals, onRefreshApprovals }: { approvals: Approva
             <option value="gemini">Force Gemini Flash</option>
             <option value="pro">Force Gemini Pro</option>
           </select>
+          <button
+            onClick={() => {
+              setSessionId(undefined);
+              setMessages([]);
+            }}
+            title="Start a fresh conversation thread"
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> New Chat
+          </button>
         </div>
       </div>
 

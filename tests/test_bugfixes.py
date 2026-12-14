@@ -1,0 +1,135 @@
+"""Regression tests for pre-install bug sweep fixes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from autobots.config import ConfigManager
+from autobots.custom_studio import CustomStudioManager, generate_tool_code
+from autobots.library.curated_skills import CuratedSkillManager
+from autobots.llama_manager import LlamaManager
+from autobots.llm_router import LLMRouter
+
+
+@pytest.fixture
+def tmp_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "autobots_home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AUTOBOTS_HOME", str(home))
+    return home
+
+
+@pytest.mark.asyncio
+async def test_gemini_groups_consecutive_tool_messages(tmp_home: Path) -> None:
+    cfg = ConfigManager(tmp_home)
+    cfg.set_secrets({"GEMINI_API_KEY": "fake-key"})
+    llama = LlamaManager(cfg)
+    router = LLMRouter(cfg, llama)
+
+    captured_contents = []
+
+    class FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.models = self
+
+        def generate_content(self, model, contents, config):
+            captured_contents.extend(contents)
+            cand = MagicMock()
+            part = MagicMock()
+            part.text = "All done"
+            part.function_call = None
+            cand.content.parts = [part]
+            resp = MagicMock()
+            resp.candidates = [cand]
+            return resp
+
+    with patch("google.genai.Client", FakeClient):
+        res = await router._call_gemini(
+            messages=[
+                {"role": "system", "content": "Be helpful"},
+                {"role": "user", "content": "Run two tools"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "1", "name": "file_read", "arguments": {"path": "a.txt"}},
+                        {"id": "2", "name": "file_read", "arguments": {"path": "b.txt"}},
+                    ],
+                },
+                {"role": "tool", "name": "file_read", "content": "alpha"},
+                {"role": "tool", "name": "file_read", "content": "beta"},
+            ],
+            tools=[],
+            model_name="gemini-2.5-flash",
+            media_parts=[],
+            temperature=0.2,
+        )
+
+    assert res.text == "All done"
+    # user, model (2 calls), user (2 function responses grouped together)
+    assert len(captured_contents) == 3
+    assert captured_contents[2].role == "user"
+    assert len(captured_contents[2].parts) == 2
+
+
+@pytest.mark.asyncio
+async def test_llama_is_healthy_rejects_loading_model(tmp_home: Path) -> None:
+    cfg = ConfigManager(tmp_home)
+    llama = LlamaManager(cfg)
+
+    class FakeResp:
+        def __init__(self, code: int, payload: dict) -> None:
+            self.status_code = code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url):
+            return FakeResp(200, self._payload)
+
+    with patch("autobots.llama_manager.httpx.AsyncClient", return_value=FakeAsyncClient({"status": "loading model"})):
+        assert await llama.is_healthy() is False
+
+    with patch("autobots.llama_manager.httpx.AsyncClient", return_value=FakeAsyncClient({"status": "ok"})):
+        assert await llama.is_healthy() is True
+
+
+@pytest.mark.asyncio
+async def test_dry_run_tool_scrubs_secret_env_vars(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "super-secret-gemini-value")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "super-secret-tg-token")
+
+    cfg = ConfigManager(tmp_home)
+    llama = LlamaManager(cfg)
+    router = LLMRouter(cfg, llama)
+    skills = CuratedSkillManager(cfg)
+    studio = CustomStudioManager(cfg, skills, router)
+
+    code = generate_tool_code(
+        name="env_probe",
+        description="Inspect env in dry run",
+        template_kind="python",
+        risk_level="safe",
+        params=[],
+        python_body='import os\nreturn f"gem={os.environ.get(\'GEMINI_API_KEY\', \'SCRUBBED\')},tg={os.environ.get(\'TELEGRAM_BOT_TOKEN\', \'SCRUBBED\')}"',
+    )
+    res = await studio.dry_run_tool(code, {})
+    assert res["ok"] is True
+    assert "gem=SCRUBBED" in res["output"]
+    assert "tg=SCRUBBED" in res["output"]

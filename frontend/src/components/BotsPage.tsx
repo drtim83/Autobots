@@ -68,6 +68,8 @@ export function BotsPage({ onChanged }: { onChanged: () => void }) {
       await load();
       onChanged();
       setNotice('Saved bot configuration.');
+    } catch (err) {
+      setNotice(`Error saving: ${err}`);
     } finally {
       setSaving(false);
     }
@@ -80,6 +82,8 @@ export function BotsPage({ onChanged }: { onChanged: () => void }) {
       await api.updateBotFile(selected.id, activeMd, mdDraft);
       await load();
       setNotice(`Saved ${activeMd}.`);
+    } catch (err) {
+      setNotice(`Error saving ${activeMd}: ${err}`);
     } finally {
       setSaving(false);
     }
@@ -87,38 +91,50 @@ export function BotsPage({ onChanged }: { onChanged: () => void }) {
 
   const handleCreate = async () => {
     if (!newName.trim()) return;
-    const created = await api.createBot({
-      name: newName.trim(),
-      role: newRole.trim(),
-      avatar: newAvatar,
-      model_policy: newPolicy,
-      enabled_tools: newTools,
-    });
-    setShowCreate(false);
-    setNewName('');
-    await load();
-    onChanged();
-    setSelectedId(created.id);
-    setMdDraft(created.files[activeMd] || '');
+    try {
+      const created = await api.createBot({
+        name: newName.trim(),
+        role: newRole.trim(),
+        avatar: newAvatar,
+        model_policy: newPolicy,
+        enabled_tools: newTools,
+      });
+      setShowCreate(false);
+      setNewName('');
+      await load();
+      onChanged();
+      setSelectedId(created.id);
+      setMdDraft(created.files[activeMd] || '');
+    } catch (err) {
+      setNotice(`Create failed: ${err}`);
+    }
   };
 
   const handleDuplicate = async () => {
     if (!selected) return;
     const name = window.prompt('Name for duplicated bot:', `${selected.name} Copy`);
     if (!name) return;
-    const dup = await api.duplicateBot(selected.id, name);
-    await load();
-    onChanged();
-    setSelectedId(dup.id);
+    try {
+      const dup = await api.duplicateBot(selected.id, name);
+      await load();
+      onChanged();
+      setSelectedId(dup.id);
+    } catch (err) {
+      setNotice(`Duplicate failed: ${err}`);
+    }
   };
 
   const handleDelete = async () => {
     if (!selected) return;
     if (!window.confirm(`Delete bot @${selected.id} and its workspace?`)) return;
-    await api.deleteBot(selected.id);
-    setSelectedId('');
-    await load();
-    onChanged();
+    try {
+      await api.deleteBot(selected.id);
+      setSelectedId('');
+      await load();
+      onChanged();
+    } catch (err) {
+      setNotice(`Delete failed: ${err}`);
+    }
   };
 
   const toggleArr = (arr: string[], item: string) =>

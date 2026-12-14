@@ -7,6 +7,7 @@ import html
 import importlib.util
 import json
 import re
+import ssl
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -496,7 +497,8 @@ class ToolRegistry:
         if name == "web_search":
             q = str(args.get("query", "")).strip()
             max_res = int(args.get("max_results") or 5)
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, verify=certifi.where()) as client:
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, verify=ssl_ctx) as client:
                 resp = await client.post(
                     "https://lite.duckduckgo.com/lite/",
                     data={"q": q},
@@ -529,7 +531,8 @@ class ToolRegistry:
             if not url.startswith(("http://", "https://")):
                 return "URL must start with http:// or https://"
             max_chars = int(args.get("max_chars") or 8000)
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, verify=certifi.where()) as client:
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, verify=ssl_ctx) as client:
                 resp = await client.get(url, headers={"User-Agent": "Autobots/1.0"})
                 resp.raise_for_status()
             text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", resp.text, flags=re.DOTALL | re.I)
@@ -633,7 +636,8 @@ class ToolRegistry:
                 "Accept": "application/json, text/event-stream",
                 **srv.headers,
             }
-            async with httpx.AsyncClient(timeout=30.0, verify=certifi.where()) as client:
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            async with httpx.AsyncClient(timeout=30.0, verify=ssl_ctx) as client:
                 resp = await client.post(srv.url, json=payload, headers=headers)
                 resp.raise_for_status()
                 return resp.text[:8000]

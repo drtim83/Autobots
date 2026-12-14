@@ -207,7 +207,7 @@ class LLMRouter:
             payload["tool_choice"] = "auto"
 
         async with self._local_semaphore:
-            async with httpx.AsyncClient(timeout=120.0, verify=certifi.where()) as client:
+            async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
                 resp = await client.post(url, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
@@ -259,11 +259,14 @@ class LLMRouter:
 
         system_parts: list[str] = []
         contents: list[types.Content] = []
-        for idx, m in enumerate(messages):
+        idx = 0
+        while idx < len(messages):
+            m = messages[idx]
             role = m["role"]
             text = str(m.get("content") or "")
             if role == "system":
                 system_parts.append(text)
+                idx += 1
             elif role == "user":
                 parts: list[types.Part] = [types.Part.from_text(text=text)]
                 if idx == len(messages) - 1 and media_parts:
@@ -272,6 +275,7 @@ class LLMRouter:
                             types.Part.from_bytes(data=mp["data"], mime_type=mp["mime_type"])
                         )
                 contents.append(types.Content(role="user", parts=parts))
+                idx += 1
             elif role == "assistant":
                 parts = []
                 if text:
@@ -284,18 +288,21 @@ class LLMRouter:
                     )
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))
+                idx += 1
             elif role == "tool":
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_function_response(
-                                name=m.get("name", "tool"),
-                                response={"result": text},
-                            )
-                        ],
+                tool_parts: list[types.Part] = []
+                while idx < len(messages) and messages[idx]["role"] == "tool":
+                    tm = messages[idx]
+                    tool_parts.append(
+                        types.Part.from_function_response(
+                            name=tm.get("name", "tool"),
+                            response={"result": str(tm.get("content") or "")},
+                        )
                     )
-                )
+                    idx += 1
+                contents.append(types.Content(role="user", parts=tool_parts))
+            else:
+                idx += 1
 
         tool_decls = None
         if tools:
@@ -359,7 +366,7 @@ class LLMRouter:
         url = f"http://{cfg.llama_host}:{cfg.llama_port}/v1/embeddings"
         try:
             async with self._local_semaphore:
-                async with httpx.AsyncClient(timeout=15.0, verify=certifi.where()) as client:
+                async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
                     resp = await client.post(url, json={"input": text, "model": "embed"})
                     if resp.status_code != 200:
                         return None

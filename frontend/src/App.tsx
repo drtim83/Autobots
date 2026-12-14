@@ -45,25 +45,41 @@ export function App() {
   useEffect(() => {
     refreshGlobal();
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${window.location.host}/ws`);
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'download_progress' && msg.data?.id) {
-          setDownloads((prev) => ({ ...prev, [msg.data.id]: msg.data }));
-        } else if (msg.type?.startsWith('approval')) {
-          api.listApprovals('pending').then((a) => setApprovals(a.approvals));
-        } else if (msg.type?.startsWith('swarm')) {
-          setWsTick((t) => t + 1);
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let stopped = false;
+
+    const connectWs = () => {
+      if (stopped) return;
+      ws = new WebSocket(`${proto}://${window.location.host}/ws`);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'download_progress' && msg.data?.id) {
+            setDownloads((prev) => ({ ...prev, [msg.data.id]: msg.data }));
+          } else if (msg.type?.startsWith('approval')) {
+            api.listApprovals('pending').then((a) => setApprovals(a.approvals));
+          } else if (msg.type?.startsWith('swarm')) {
+            setWsTick((t) => t + 1);
+          }
+        } catch {
+          /* ignore */
         }
-      } catch {
-        /* ignore */
-      }
+      };
+      ws.onclose = () => {
+        if (!stopped) {
+          reconnectTimer = setTimeout(connectWs, 3000);
+        }
+      };
     };
+
+    connectWs();
     const timer = setInterval(refreshGlobal, 15000);
     return () => {
+      stopped = true;
       clearInterval(timer);
-      ws.close();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      ws?.close();
     };
   }, []);
 

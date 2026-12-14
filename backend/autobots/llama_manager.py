@@ -93,11 +93,11 @@ class LlamaManager:
         cfg = self.cfg_mgr.config
         url = f"http://{cfg.llama_host}:{cfg.llama_port}/health"
         try:
-            async with httpx.AsyncClient(timeout=2.0, verify=certifi.where()) as client:
+            async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
                 resp = await client.get(url)
                 if resp.status_code == 200:
                     data = resp.json()
-                    return data.get("status") in ("ok", "loading model", None) or resp.status_code == 200
+                    return data.get("status", "ok") == "ok"
         except Exception:
             return False
         return False
@@ -203,8 +203,8 @@ class LlamaManager:
             )
             self._current_model = str(model_file)
 
-        # Wait briefly for health endpoint (up to 15s)
-        for _ in range(30):
+        # Wait for health endpoint (up to 45s for model load into Metal GPU)
+        for _ in range(90):
             if not self._is_process_alive():
                 tail = ""
                 try:

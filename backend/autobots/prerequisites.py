@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import platform
 import shutil
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -277,8 +278,9 @@ class PrerequisiteManager:
         dest = self.cfg_mgr.models_dir / entry["filename"]
         part = self.cfg_mgr.models_dir / f"{entry['filename']}.part"
         try:
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
             async with httpx.AsyncClient(
-                follow_redirects=True, timeout=None, verify=certifi.where()
+                follow_redirects=True, timeout=None, verify=ssl_ctx
             ) as client:
                 async with client.stream("GET", entry["url"]) as resp:
                     resp.raise_for_status()
@@ -373,7 +375,8 @@ class PrerequisiteManager:
             return {"ok": False, "error": "No TELEGRAM_BOT_TOKEN provided."}
         url = f"https://api.telegram.org/bot{tok}/getMe"
         try:
-            async with httpx.AsyncClient(timeout=10.0, verify=certifi.where()) as client:
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            async with httpx.AsyncClient(timeout=10.0, verify=ssl_ctx) as client:
                 resp = await client.get(url)
                 data = resp.json()
                 if not data.get("ok"):

@@ -6,6 +6,7 @@ import ast
 import asyncio
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -145,13 +146,15 @@ def run(args: dict, ctx: dict) -> str:
         url_tpl = http_url.strip() or "https://httpbin.org/get"
         method = http_method.upper() if http_method.upper() in ("GET", "POST", "PUT", "DELETE") else "GET"
         body = f'''import json
+import ssl
 import certifi
 import httpx
 
 def run(args: dict, ctx: dict) -> str:
     url = {url_tpl!r}.format(**args)
     method = {method!r}
-    with httpx.Client(timeout=20.0, verify=certifi.where()) as client:
+    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    with httpx.Client(timeout=20.0, verify=ssl_ctx) as client:
         if method == "GET":
             resp = client.get(url, params=args)
         else:
@@ -328,10 +331,19 @@ if asyncio.iscoroutine(res):
 print(res if isinstance(res, str) else json.dumps(res, indent=2, default=str))
 '''
             runner_path.write_text(runner_code, encoding="utf-8")
+            # Scrub sensitive credentials from subprocess environment
+            safe_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not any(
+                    k.upper().endswith(sfx) for sfx in ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+                )
+            }
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 str(runner_path),
                 cwd=tmpdir,
+                env=safe_env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

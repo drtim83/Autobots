@@ -28,6 +28,12 @@ final class BackendManager: ObservableObject {
         let existing = env["PATH"] ?? ""
         env["PATH"] = (extraPaths + [existing]).joined(separator: ":")
         env["AUTOBOTS_ROOT"] = rootPath
+        let backendPath = "\(rootPath)/backend"
+        if let existingPy = env["PYTHONPATH"], !existingPy.isEmpty {
+            env["PYTHONPATH"] = "\(backendPath):\(existingPy)"
+        } else {
+            env["PYTHONPATH"] = backendPath
+        }
         return env
     }
 
@@ -51,6 +57,41 @@ final class BackendManager: ObservableObject {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
+    private func checkHealthOnce() -> Bool {
+        let healthURL = URL(string: "http://127.0.0.1:\(port)/api/health")!
+        var req = URLRequest(url: healthURL)
+        req.timeoutInterval = 1.5
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               let data = data,
+               let str = String(data: data, encoding: .utf8),
+               str.contains("\"ok\"") {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.0)
+        return ok
+    }
+
+    private func pythonHasDeps(_ pythonPath: String, env: [String: String]) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: pythonPath) else { return false }
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: pythonPath)
+        check.arguments = ["-c", "import fastapi, uvicorn, telegram, google.genai, autobots"]
+        check.environment = env
+        do {
+            try check.run()
+            check.waitUntilExit()
+            return check.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
     func start() {
         stop()
         let rootPath = resolveRootPath()
@@ -63,36 +104,60 @@ final class BackendManager: ObservableObject {
         let managedPython = "\(managedVenvDir)/bin/python"
 
         DispatchQueue.global(qos: .userInitiated).async {
+            if self.checkHealthOnce() {
+                DispatchQueue.main.async {
+                    self.isReady = true
+                    self.statusMessage = "Autobots Online"
+                }
+                return
+            }
+
             let env = self.augmentedEnvironment(rootPath: rootPath)
             var pythonExec: String? = nil
 
-            if FileManager.default.isExecutableFile(atPath: devVenvPython) {
+            if self.pythonHasDeps(devVenvPython, env: env) {
                 pythonExec = devVenvPython
-            } else if FileManager.default.isExecutableFile(atPath: managedPython) {
+            } else if self.pythonHasDeps(managedPython, env: env) {
                 pythonExec = managedPython
             } else if let uvPath = self.findUvPath() {
                 DispatchQueue.main.async {
-                    self.statusMessage = "Installing Autobots Python runtime (first launch)..."
+                    self.statusMessage = "Installing Autobots Python runtime (first launch, ~30s)..."
                 }
+                let setupLog = "\(autobotsHome)/autobots_setup.log"
                 let setup = Process()
                 setup.executableURL = URL(fileURLWithPath: "/bin/zsh")
                 setup.arguments = [
                     "-lc",
-                    "\"\(uvPath)\" venv --python 3.11 \"\(managedVenvDir)\" && \"\(uvPath)\" pip install --python \"\(managedPython)\" -e \"\(rootPath)\"",
+                    "\"\(uvPath)\" venv --python 3.11 \"\(managedVenvDir)\" && \"\(uvPath)\" pip install --python \"\(managedPython)\" -r \"\(rootPath)/pyproject.toml\"",
                 ]
                 setup.environment = env
+                FileManager.default.createFile(atPath: setupLog, contents: nil)
+                if let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: setupLog)) {
+                    setup.standardOutput = fh
+                    setup.standardError = fh
+                }
                 try? setup.run()
                 setup.waitUntilExit()
-                if FileManager.default.isExecutableFile(atPath: managedPython) {
+                if self.pythonHasDeps(managedPython, env: env) {
                     pythonExec = managedPython
+                } else {
+                    let errTail = (try? String(contentsOfFile: setupLog, encoding: .utf8))?.suffix(400) ?? ""
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Python runtime setup failed. Check ~/.autobots/autobots_setup.log\n\(errTail)"
+                    }
+                    return
                 }
             }
 
             guard let py = pythonExec else {
                 DispatchQueue.main.async {
-                    self.statusMessage = "Missing uv or Python 3.11 environment. Run 'brew install uv' then Restart Backend."
+                    self.statusMessage = "Missing uv or Python 3.11 environment. Run 'brew install uv' then click Retry."
                 }
                 return
+            }
+
+            DispatchQueue.main.async {
+                self.statusMessage = "Launching Autobots server..."
             }
 
             let proc = Process()
@@ -104,12 +169,12 @@ final class BackendManager: ObservableObject {
                 "--host", "127.0.0.1",
                 "--port", "\(self.port)",
             ]
-            proc.currentDirectoryURL = URL(fileURLWithPath: rootPath)
+            proc.currentDirectoryURL = URL(fileURLWithPath: autobotsHome)
             proc.environment = env
 
-            let logURL = URL(fileURLWithPath: "\(autobotsHome)/autobots_desktop.log")
-            FileManager.default.createFile(atPath: logURL.path, contents: nil)
-            if let fh = try? FileHandle(forWritingTo: logURL) {
+            let logPath = "\(autobotsHome)/autobots_desktop.log"
+            FileManager.default.createFile(atPath: logPath, contents: nil)
+            if let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath)) {
                 proc.standardOutput = fh
                 proc.standardError = fh
             }
@@ -117,7 +182,7 @@ final class BackendManager: ObservableObject {
             do {
                 try proc.run()
                 self.process = proc
-                self.pollHealth()
+                self.pollHealth(logPath: logPath)
             } catch {
                 DispatchQueue.main.async {
                     self.statusMessage = "Failed to launch backend: \(error.localizedDescription)"
@@ -126,12 +191,16 @@ final class BackendManager: ObservableObject {
         }
     }
 
-    private func pollHealth() {
-        let healthURL = URL(string: "http://127.0.0.1:\(port)/api/health")!
-        for _ in 0..<40 {
-            if let data = try? Data(contentsOf: healthURL),
-               let str = String(data: data, encoding: .utf8),
-               str.contains("\"ok\"") {
+    private func pollHealth(logPath: String) {
+        for _ in 0..<60 {
+            if let proc = process, !proc.isRunning {
+                let tail = (try? String(contentsOfFile: logPath, encoding: .utf8))?.suffix(500) ?? ""
+                DispatchQueue.main.async {
+                    self.statusMessage = "Backend exited early. Check ~/.autobots/autobots_desktop.log\n\(tail)"
+                }
+                return
+            }
+            if checkHealthOnce() {
                 DispatchQueue.main.async {
                     self.isReady = true
                     self.statusMessage = "Autobots Online"
@@ -157,13 +226,85 @@ final class BackendManager: ObservableObject {
     }
 }
 
+final class WebUIDelegate: NSObject, WKUIDelegate {
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping ([URL]?) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.begin { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "Autobots"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+        completionHandler()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "Confirm"
+        alert.informativeText = message
+        alert.addButton(withTitle: "Confirm")
+        alert.addButton(withTitle: "Cancel")
+        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = prompt
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        if alert.runModal() == .alertFirstButtonReturn {
+            completionHandler(input.stringValue)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
 struct WebStudioView: NSViewRepresentable {
     let url: URL
+
+    func makeCoordinator() -> WebUIDelegate {
+        WebUIDelegate()
+    }
 
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         let wv = WKWebView(frame: .zero, configuration: config)
+        wv.uiDelegate = context.coordinator
         wv.load(URLRequest(url: url))
         return wv
     }

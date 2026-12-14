@@ -45,6 +45,19 @@ export function SetupWizardPage({ downloads, onRefreshGlobal }: Props) {
     load();
   }, []);
 
+  const completedDownloads = Object.values(downloads)
+    .filter((d) => d.status === 'completed')
+    .map((d) => d.id)
+    .sort()
+    .join(',');
+
+  useEffect(() => {
+    if (completedDownloads) {
+      load();
+      onRefreshGlobal();
+    }
+  }, [completedDownloads]);
+
   const handleInstallLlama = async () => {
     setInstallingLlama(true);
     setInstallOutput('Running brew install llama.cpp...');

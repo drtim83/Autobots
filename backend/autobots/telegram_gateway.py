@@ -265,7 +265,7 @@ class TelegramGateway:
         if not user or not msg:
             return
         expected = self.cfg_mgr.config.telegram_pairing_code
-        provided = " ".join(context.args).strip().upper()
+        provided = " ".join(context.args or []).strip().upper()
         if expected and provided == expected:
             ids = list(set([*self.cfg_mgr.config.telegram_allowed_user_ids, user.id]))
             self.cfg_mgr.save_config({"telegram_allowed_user_ids": ids, "telegram_pairing_code": ""})
@@ -319,10 +319,11 @@ class TelegramGateway:
         msg = update.effective_message
         if not msg:
             return
-        if not context.args:
+        args = context.args or []
+        if not args:
             await msg.reply_text("Usage: /use <bot_id>")
             return
-        target = context.args[0].lstrip("@").lower()
+        target = args[0].lstrip("@").lower()
         bot = self.bots.get_bot(target)
         if not bot:
             await msg.reply_text(f"Bot '{target}' not found. Run /bots to see available bots.")
@@ -337,7 +338,7 @@ class TelegramGateway:
         msg = update.effective_message
         if not msg:
             return
-        raw = " ".join(context.args).strip()
+        raw = " ".join(context.args or []).strip()
         if not raw:
             await msg.reply_text("Usage: /newbot <name> | <role>")
             return
@@ -364,20 +365,24 @@ class TelegramGateway:
         msg = update.effective_message
         if not msg:
             return
-        if not context.args:
+        args = context.args or []
+        if not args:
             await msg.reply_text("Usage: /model <local|flash|pro|auto|fallback>")
             return
-        choice = context.args[0].lower()
+        choice = args[0].lower()
         chat_id = str(update.effective_chat.id if update.effective_chat else 0)
         bot_id = self._active_bot_by_chat.get(chat_id, self.cfg_mgr.config.default_bot_id)
-        if choice in ("flash", "pro"):
-            self.bots.update_bot(bot_id, {"model_policy": "gemini", "gemini_tier": choice})
-        elif choice in ("local", "gemini", "auto", "fallback"):
-            self.bots.update_bot(bot_id, {"model_policy": choice})
-        else:
-            await msg.reply_text("Choose one of: local, flash, pro, auto, fallback")
-            return
-        await msg.reply_text(f"Updated @{bot_id} routing to: {choice}")
+        try:
+            if choice in ("flash", "pro"):
+                self.bots.update_bot(bot_id, {"model_policy": "gemini", "gemini_tier": choice})
+            elif choice in ("local", "gemini", "auto", "fallback"):
+                self.bots.update_bot(bot_id, {"model_policy": choice})
+            else:
+                await msg.reply_text("Choose one of: local, flash, pro, auto, fallback")
+                return
+            await msg.reply_text(f"Updated @{bot_id} routing to: {choice}")
+        except Exception as exc:
+            await msg.reply_text(f"Could not update @{bot_id}: {exc}")
 
     async def _cmd_status(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
@@ -403,7 +408,7 @@ class TelegramGateway:
         msg = update.effective_message
         if not msg:
             return
-        goal = " ".join(context.args).strip()
+        goal = " ".join(context.args or []).strip()
         if not goal:
             await msg.reply_text("Usage: /swarm <goal description>")
             return
@@ -426,8 +431,9 @@ class TelegramGateway:
         msg = update.effective_message
         if not msg:
             return
-        if context.args:
-            run = await self.swarm.get_run(context.args[0])
+        args = context.args or []
+        if args:
+            run = await self.swarm.get_run(args[0])
             if not run:
                 await msg.reply_text("Swarm run not found.")
                 return
@@ -444,12 +450,13 @@ class TelegramGateway:
         if not await self._guard(update):
             return
         msg = update.effective_message
-        if not msg or not context.args:
+        args = context.args or []
+        if not msg or not args:
             if msg:
                 await msg.reply_text("Usage: /swarm_stop <run_id>")
             return
         try:
-            run = await self.swarm.stop_swarm(context.args[0])
+            run = await self.swarm.stop_swarm(args[0])
             await msg.reply_text(f"Stopped swarm {run['id']}.")
         except Exception as exc:
             await msg.reply_text(f"Error: {exc}")
@@ -458,12 +465,13 @@ class TelegramGateway:
         if not await self._guard(update):
             return
         msg = update.effective_message
-        if not msg or len(context.args) < 2:
+        args = context.args or []
+        if not msg or len(args) < 2:
             if msg:
                 await msg.reply_text("Usage: /delegate <bot_id> <task>")
             return
-        bot_id = context.args[0].lstrip("@").lower()
-        task = " ".join(context.args[1:])
+        bot_id = args[0].lstrip("@").lower()
+        task = " ".join(args[1:])
         try:
             res = await self.runner.run_turn(
                 bot_id=bot_id,
@@ -482,7 +490,7 @@ class TelegramGateway:
         msg = update.effective_message
         if not msg:
             return
-        query = " ".join(context.args).strip()
+        query = " ".join(context.args or []).strip()
         chat_id = str(update.effective_chat.id if update.effective_chat else 0)
         bot_id = self._active_bot_by_chat.get(chat_id, self.cfg_mgr.config.default_bot_id)
         items = (
