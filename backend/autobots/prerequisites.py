@@ -349,6 +349,32 @@ class PrerequisiteManager:
             self._download_status[cid] = st
             await self.ws_hub.broadcast("download_progress", st)
 
+    async def list_gemini_models(self, api_key: str | None = None) -> dict[str, Any]:
+        key = (api_key or self.cfg_mgr.get_secret("GEMINI_API_KEY")).strip()
+        if not key:
+            return {"ok": False, "models": [], "error": "No GEMINI_API_KEY provided."}
+        try:
+            from google import genai
+
+            def _fetch() -> list[str]:
+                client = genai.Client(api_key=key)
+                found: list[str] = []
+                for m in client.models.list():
+                    name = str(getattr(m, "name", "") or "")
+                    if name.startswith("models/"):
+                        name = name[len("models/") :]
+                    if "gemini" not in name.lower():
+                        continue
+                    actions = [str(a) for a in (getattr(m, "supported_actions", None) or [])]
+                    if not actions or "generateContent" in actions:
+                        found.append(name)
+                return sorted(set(found))
+
+            models = await asyncio.to_thread(_fetch)
+            return {"ok": True, "models": models}
+        except Exception as exc:
+            return {"ok": False, "models": [], "error": str(exc)}
+
     async def test_gemini(self, api_key: str | None = None) -> dict[str, Any]:
         key = (api_key or self.cfg_mgr.get_secret("GEMINI_API_KEY")).strip()
         if not key:
@@ -356,16 +382,53 @@ class PrerequisiteManager:
         try:
             from google import genai
 
-            def _call() -> str:
+            configured_model = self.cfg_mgr.config.default_gemini_flash
+
+            def _call(model_id: str) -> str:
                 client = genai.Client(api_key=key)
                 resp = client.models.generate_content(
-                    model=self.cfg_mgr.config.default_gemini_flash,
+                    model=model_id,
                     contents="Reply with OK.",
                 )
                 return (resp.text or "").strip()
 
-            text = await asyncio.to_thread(_call)
-            return {"ok": True, "model": self.cfg_mgr.config.default_gemini_flash, "reply": text}
+            used_model = configured_model
+            try:
+                text = await asyncio.to_thread(_call, used_model)
+            except Exception as first_exc:
+                if "404" in str(first_exc) or "NOT_FOUND" in str(first_exc):
+                    fallback_candidates = ["gemini-3.5-flash-lite"]
+                    listed = await self.list_gemini_models(key)
+                    for m in listed.get("models", []):
+                        if m not in fallback_candidates:
+                            fallback_candidates.append(m)
+                    last_err = first_exc
+                    text = ""
+                    for cand in fallback_candidates[:5]:
+                        try:
+                            text = await asyncio.to_thread(_call, cand)
+                            used_model = cand
+                            self.cfg_mgr.save_config(
+                                {
+                                    "default_gemini_flash": cand,
+                                    "default_gemini_pro": cand,
+                                }
+                            )
+                            break
+                        except Exception as cand_exc:
+                            last_err = cand_exc
+                    else:
+                        raise last_err
+                else:
+                    raise
+
+            listed = await self.list_gemini_models(key)
+            return {
+                "ok": True,
+                "model": used_model,
+                "reply": text,
+                "models": listed.get("models", []),
+            }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

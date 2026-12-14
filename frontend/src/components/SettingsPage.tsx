@@ -25,6 +25,15 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
   const [showGemini, setShowGemini] = useState(false);
   const [showTg, setShowTg] = useState(false);
   const [testResult, setTestResult] = useState('');
+  const [geminiFlash, setGeminiFlash] = useState('gemini-3.5-flash-lite');
+  const [geminiPro, setGeminiPro] = useState('gemini-3.5-flash-lite');
+  const [availableGeminiModels, setAvailableGeminiModels] = useState<string[]>([
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+  ]);
 
   const load = async () => {
     const s = await api.getSettings();
@@ -32,6 +41,8 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
     setAllowedIds(((cfg.telegram_allowed_user_ids as number[]) || []).join(', '));
     setRoots(((cfg.allowed_workspace_roots as string[]) || []).join('\n'));
     setMcpServers((cfg.mcp_servers as McpEntry[]) || []);
+    setGeminiFlash(String(cfg.default_gemini_flash || 'gemini-3.5-flash-lite'));
+    setGeminiPro(String(cfg.default_gemini_pro || 'gemini-3.5-flash-lite'));
     setMasked(s.secrets);
     setTgState(s.telegram);
   };
@@ -63,6 +74,8 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
           telegram_allowed_user_ids: ids,
           allowed_workspace_roots: rootList,
           mcp_servers: mcpServers,
+          default_gemini_flash: geminiFlash.trim() || 'gemini-3.5-flash-lite',
+          default_gemini_pro: geminiPro.trim() || 'gemini-3.5-flash-lite',
         },
         restart_telegram:
           Boolean(tgToken.trim()) ||
@@ -82,9 +95,28 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
     setTestResult('Testing Gemini API...');
     try {
       const res = await api.testGemini(geminiKey.trim() || undefined);
-      setTestResult(res.ok ? `Gemini OK: "${res.reply}"` : `Gemini failed: ${res.error}`);
+      if (res.models?.length) setAvailableGeminiModels(res.models);
+      if (res.model) setGeminiFlash(res.model);
+      setTestResult(
+        res.ok ? `Gemini OK (${res.model}): "${res.reply}"` : `Gemini failed: ${res.error}`,
+      );
     } catch (err) {
       setTestResult(`Gemini error: ${err}`);
+    }
+  };
+
+  const handleLoadGeminiModels = async () => {
+    setTestResult('Loading available Gemini models...');
+    try {
+      const res = await api.listGeminiModels(geminiKey.trim() || undefined);
+      if (res.ok && res.models.length) {
+        setAvailableGeminiModels(res.models);
+        setTestResult(`Loaded ${res.models.length} Gemini models from your account.`);
+      } else {
+        setTestResult(`Could not list models: ${res.error || 'none returned'}`);
+      }
+    } catch (err) {
+      setTestResult(`Error listing models: ${err}`);
     }
   };
 
@@ -174,6 +206,41 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
           </div>
         </div>
         {testResult && <div className="text-xs text-indigo-300">{testResult}</div>}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+          <div>
+            <div className="flex items-center justify-between">
+              <label className="text-xs text-slate-400">Default Gemini Flash Model</label>
+              <button
+                type="button"
+                onClick={handleLoadGeminiModels}
+                className="text-[11px] text-indigo-300 hover:underline"
+              >
+                Load My Models
+              </button>
+            </div>
+            <input
+              list="gemini-models-list"
+              value={geminiFlash}
+              onChange={(e) => setGeminiFlash(e.target.value)}
+              className="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs font-mono text-white"
+            />
+          </div>
+          <div>
+            <label className="text-xs text-slate-400">Default Gemini Pro Model</label>
+            <input
+              list="gemini-models-list"
+              value={geminiPro}
+              onChange={(e) => setGeminiPro(e.target.value)}
+              className="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs font-mono text-white"
+            />
+          </div>
+          <datalist id="gemini-models-list">
+            {availableGeminiModels.map((m) => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
+        </div>
 
         <div className="text-xs text-slate-400">
           Telegram Gateway:{' '}

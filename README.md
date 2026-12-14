@@ -13,7 +13,7 @@
 | :--- | :--- | :--- |
 | **Markdown Bot Workspaces** | OpenClaw | Every bot lives in `~/.autobots/bots/<bot-id>/` with editable `SOUL.md`, `IDENTITY.md`, `USER.md`, `HEARTBEAT.md`, and `TOOLS.md`. |
 | **Persistent FTS5 + Vector Memory** | Hermes Agent | Async SQLite (WAL) + FTS5 BM25 recall + optional local `nomic-embed-text` semantic similarity + history compression. |
-| **Dual-Brain LLM Router** | Hybrid Architecture | Seamlessly routes between local `llama-server` (`127.0.0.1:8080/v1`) and Google Gemini (`gemini-2.5-flash` / `pro`), with `asyncio.Semaphore(1)` RAM protection for 8 GB M2 Macs. |
+| **Dual-Brain LLM Router** | Hybrid Architecture | Seamlessly routes between local `llama-server` (`127.0.0.1:8080/v1`) and Google Gemini (`gemini-3.5-flash-lite` or any model on your key), with `asyncio.Semaphore(1)` RAM protection for 8 GB M2 Macs. |
 | **Multi-Agent & `/swarm`** | Native Coordinator/Workers | Launch `/swarm <goal>` from Telegram or the UI. Coordinator plans subtasks, specialist bots execute on a shared SQLite board, and results synthesize back to Telegram. |
 | **Telegram Command Center** | OpenClaw + Hermes | Allowlist/pairing security, `@botname` routing, Telegram Forum Topics, multimodal photos/voice/docs, and inline **Approve / Deny** buttons for risky shell/file commands. |
 | **Proactive Heartbeats & Cron** | OpenClaw + Hermes | Local-LLM heartbeats ($0 cost) + 5-field cron jobs that only alert Telegram when actionable. |

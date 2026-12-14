@@ -27,7 +27,8 @@ export const api = {
   installLlama: () => req<{ ok: boolean; error?: string; output?: string }>('/api/prerequisites/install-llama', { method: 'POST' }),
   downloadModel: (id: string) => req<{ status: string }>(`/api/prerequisites/download-model/${id}`, { method: 'POST' }),
   cancelDownload: (id: string) => req<{ status: string }>(`/api/prerequisites/cancel-download/${id}`, { method: 'POST' }),
-  testGemini: (value?: string) => req<{ ok: boolean; reply?: string; error?: string }>('/api/prerequisites/test-gemini', { method: 'POST', body: JSON.stringify({ value }) }),
+  testGemini: (value?: string) => req<{ ok: boolean; model?: string; reply?: string; models?: string[]; error?: string }>('/api/prerequisites/test-gemini', { method: 'POST', body: JSON.stringify({ value }) }),
+  listGeminiModels: (value?: string) => req<{ ok: boolean; models: string[]; error?: string }>('/api/gemini/models', { method: 'POST', body: JSON.stringify({ value }) }),
   testTelegram: (value?: string) => req<{ ok: boolean; username?: string; error?: string }>('/api/prerequisites/test-telegram', { method: 'POST', body: JSON.stringify({ value }) }),
 
   llamaStatus: () => req<import('./types').LlamaStatus>('/api/llama/status'),

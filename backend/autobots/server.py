@@ -294,6 +294,10 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
     async def test_gemini(req: PrereqTestReq) -> dict[str, Any]:
         return await rt.prereq_mgr.test_gemini(req.value)
 
+    @app.post("/api/gemini/models")
+    async def list_gemini_models(req: PrereqTestReq) -> dict[str, Any]:
+        return await rt.prereq_mgr.list_gemini_models(req.value)
+
     @app.post("/api/prerequisites/test-telegram")
     async def test_telegram(req: PrereqTestReq) -> dict[str, Any]:
         return await rt.prereq_mgr.test_telegram(req.value)

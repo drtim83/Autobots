@@ -45,8 +45,8 @@ class AppConfig(BaseModel):
     llama_ctx_size: int = 4096
     llama_gpu_layers: int = 99
     default_local_model: str = ""
-    default_gemini_flash: str = "gemini-2.5-flash"
-    default_gemini_pro: str = "gemini-2.5-pro"
+    default_gemini_flash: str = "gemini-3.5-flash-lite"
+    default_gemini_pro: str = "gemini-3.5-flash-lite"
     default_bot_id: str = "optimus"
     telegram_allowed_user_ids: list[int] = Field(default_factory=list)
     telegram_pairing_code: str = ""
@@ -92,6 +92,12 @@ class ConfigManager:
                 cfg = AppConfig()
         else:
             cfg = AppConfig()
+        # Migrate retired 2.5 defaults to active 3.5-flash-lite
+        retired = {"gemini-2.5-flash", "gemini-2.5-pro"}
+        if cfg.default_gemini_flash in retired:
+            cfg.default_gemini_flash = "gemini-3.5-flash-lite"
+        if cfg.default_gemini_pro in retired:
+            cfg.default_gemini_pro = "gemini-3.5-flash-lite"
         if not cfg.allowed_workspace_roots:
             cfg.allowed_workspace_roots = [
                 str(self.home),

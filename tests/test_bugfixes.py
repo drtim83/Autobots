@@ -133,3 +133,15 @@ async def test_dry_run_tool_scrubs_secret_env_vars(
     assert res["ok"] is True
     assert "gem=SCRUBBED" in res["output"]
     assert "tg=SCRUBBED" in res["output"]
+
+
+def test_config_migrates_retired_gemini_25_models(tmp_home: Path) -> None:
+    import json
+
+    (tmp_home / "config.json").write_text(
+        json.dumps({"default_gemini_flash": "gemini-2.5-flash", "default_gemini_pro": "gemini-2.5-pro"}),
+        encoding="utf-8",
+    )
+    cfg = ConfigManager(tmp_home)
+    assert cfg.config.default_gemini_flash == "gemini-3.5-flash-lite"
+    assert cfg.config.default_gemini_pro == "gemini-3.5-flash-lite"
