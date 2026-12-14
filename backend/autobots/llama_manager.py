@@ -16,6 +16,19 @@ import psutil
 from .config import ConfigManager
 
 
+def _is_clip_gguf(path: Path) -> bool:
+    """Detect CLIP/mmproj vision projector GGUFs via GGUF header metadata."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+        return (
+            b"general.architecture" in head
+            and b"\x04\x00\x00\x00\x00\x00\x00\x00clip" in head
+        )
+    except OSError:
+        return False
+
+
 class LlamaManager:
     """Starts, stops, monitors, and discovers models for local llama-server."""
 
@@ -58,23 +71,29 @@ class LlamaManager:
                 continue
             try:
                 for path in root.rglob("*.gguf"):
-                    resolved = path.resolve()
-                    if resolved in seen:
+                    orig_name = path.name.lower()
+                    # Check symlink/file name BEFORE resolving Hugging Face blob hashes
+                    if (
+                        orig_name.startswith("ggml-vocab-")
+                        or "mmproj" in orig_name
+                        or "clip" in orig_name
+                    ):
                         continue
-                    name = resolved.name.lower()
-                    # Skip llama.cpp vocab-only fixtures and vision projector sidecars
-                    if name.startswith("ggml-vocab-") or name.startswith("mmproj"):
+                    resolved = path.resolve()
+                    if not resolved.is_file() or resolved in seen:
                         continue
                     seen.add(resolved)
+                    if _is_clip_gguf(resolved):
+                        continue
                     stat = resolved.stat()
                     size_mb = round(stat.st_size / (1024 * 1024), 1)
                     if size_mb < 10:
                         continue
-                    is_embedding = "embed" in name or "bge" in name
+                    is_embedding = "embed" in orig_name or "bge" in orig_name
                     models.append(
                         {
-                            "name": resolved.name,
-                            "path": str(resolved),
+                            "name": path.name,
+                            "path": str(path),
                             "size_mb": size_mb,
                             "size_gb": round(size_mb / 1024, 2),
                             "is_embedding": is_embedding,
@@ -148,6 +167,19 @@ class LlamaManager:
 
             cfg = self.cfg_mgr.config
             target_model = model_path or cfg.default_local_model
+            if target_model:
+                candidate = Path(target_model).expanduser()
+                if (
+                    not candidate.is_file()
+                    or "mmproj" in candidate.name.lower()
+                    or _is_clip_gguf(candidate.resolve())
+                ):
+                    if model_path:
+                        raise RuntimeError(
+                            f"'{candidate.name}' is a CLIP/mmproj vision projector, not a main chat LLM."
+                        )
+                    target_model = ""
+
             if not target_model:
                 chat_models = [m for m in self.list_local_models() if not m["is_embedding"]]
                 if not chat_models:

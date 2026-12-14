@@ -145,3 +145,40 @@ def test_config_migrates_retired_gemini_25_models(tmp_home: Path) -> None:
     cfg = ConfigManager(tmp_home)
     assert cfg.config.default_gemini_flash == "gemini-3.5-flash-lite"
     assert cfg.config.default_gemini_pro == "gemini-3.5-flash-lite"
+
+
+def test_llama_manager_filters_hf_symlink_mmproj_and_clip_gguf(tmp_home: Path) -> None:
+    cfg = ConfigManager(tmp_home)
+    hf_dir = tmp_home / "hf_mock"
+    blobs = hf_dir / "blobs"
+    snaps = hf_dir / "snapshots" / "abc"
+    blobs.mkdir(parents=True)
+    snaps.mkdir(parents=True)
+
+    # Create a >10 MB fake CLIP mmproj blob & symlink
+    clip_blob = blobs / "d312c4d02fd46eea"
+    clip_blob.write_bytes(
+        b"GGUF\x03\x00\x00\x00general.architecture\x04\x00\x00\x00\x00\x00\x00\x00clip"
+        + b"\x00" * (11 * 1024 * 1024)
+    )
+    (snaps / "mmproj-BF16.gguf").symlink_to(clip_blob)
+    # Even if named oddly without mmproj, CLIP header must be filtered
+    (snaps / "vision-sidecar.gguf").symlink_to(clip_blob)
+
+    # Create a >10 MB fake chat LLM blob & symlink
+    llm_blob = blobs / "be3ccca13a9d1bc8"
+    llm_blob.write_bytes(
+        b"GGUF\x03\x00\x00\x00general.architecture\x05\x00\x00\x00\x00\x00\x00\x00qwen2"
+        + b"\x00" * (11 * 1024 * 1024)
+    )
+    (snaps / "Qwen3.5-2B-Q4_K_M.gguf").symlink_to(llm_blob)
+
+    cfg.save_config({"extra_model_dirs": [str(hf_dir)]})
+    llama = LlamaManager(cfg)
+    models = llama.list_local_models()
+    names = [m["name"] for m in models]
+    assert "Qwen3.5-2B-Q4_K_M.gguf" in names
+    assert "mmproj-BF16.gguf" not in names
+    assert "vision-sidecar.gguf" not in names
+    assert "d312c4d02fd46eea" not in names
+    assert "be3ccca13a9d1bc8" not in names
