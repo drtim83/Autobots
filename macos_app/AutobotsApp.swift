@@ -293,6 +293,34 @@ final class WebUIDelegate: NSObject, WKUIDelegate {
     }
 }
 
+final class AutobotsWebView: WKWebView {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if flags == .command {
+                switch chars {
+                case "v":
+                    if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) { return true }
+                case "c":
+                    if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+                case "x":
+                    if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) { return true }
+                case "a":
+                    if NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self) { return true }
+                case "z":
+                    if NSApp.sendAction(Selector(("undo:")), to: nil, from: self) { return true }
+                default:
+                    break
+                }
+            } else if flags == [.command, .shift], chars == "z" {
+                if NSApp.sendAction(Selector(("redo:")), to: nil, from: self) { return true }
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 struct WebStudioView: NSViewRepresentable {
     let url: URL
 
@@ -303,7 +331,7 @@ struct WebStudioView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
-        let wv = WKWebView(frame: .zero, configuration: config)
+        let wv = AutobotsWebView(frame: .zero, configuration: config)
         wv.uiDelegate = context.coordinator
         wv.load(URLRequest(url: url))
         return wv
