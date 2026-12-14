@@ -25,7 +25,7 @@ final class BackendManager: ObservableObject {
         ]
         for key in caKeys {
             if let path = env[key],
-               path.hasPrefix("/tmp/") || path.hasPrefix("/var/folders/") || !FileManager.default.fileExists(atPath: path) {
+               !FileManager.default.fileExists(atPath: path) {
                 env.removeValue(forKey: key)
             }
         }

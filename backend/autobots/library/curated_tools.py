@@ -7,17 +7,15 @@ import html
 import importlib.util
 import json
 import re
-import ssl
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-import certifi
 import httpx
 
 from ..approvals import ApprovalManager
-from ..config import ConfigManager
+from ..config import ConfigManager, get_ssl_context
 from ..db import Database, new_id, utc_now
 from ..memory import MemoryManager
 
@@ -497,7 +495,7 @@ class ToolRegistry:
         if name == "web_search":
             q = str(args.get("query", "")).strip()
             max_res = int(args.get("max_results") or 5)
-            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            ssl_ctx = get_ssl_context()
             async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, verify=ssl_ctx) as client:
                 resp = await client.post(
                     "https://lite.duckduckgo.com/lite/",
@@ -531,7 +529,7 @@ class ToolRegistry:
             if not url.startswith(("http://", "https://")):
                 return "URL must start with http:// or https://"
             max_chars = int(args.get("max_chars") or 8000)
-            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            ssl_ctx = get_ssl_context()
             async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, verify=ssl_ctx) as client:
                 resp = await client.get(url, headers={"User-Agent": "Autobots/1.0"})
                 resp.raise_for_status()
@@ -636,7 +634,7 @@ class ToolRegistry:
                 "Accept": "application/json, text/event-stream",
                 **srv.headers,
             }
-            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            ssl_ctx = get_ssl_context()
             async with httpx.AsyncClient(timeout=30.0, verify=ssl_ctx) as client:
                 resp = await client.post(srv.url, json=payload, headers=headers)
                 resp.raise_for_status()

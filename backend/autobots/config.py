@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,12 @@ def sanitize_ssl_env() -> None:
             os.environ.pop(key, None)
     if not os.environ.get("SSL_CERT_FILE"):
         os.environ["SSL_CERT_FILE"] = certifi.where()
+
+
+def get_ssl_context() -> ssl.SSLContext:
+    """Return an SSLContext honoring a valid SSL_CERT_FILE or falling back to certifi."""
+    sanitize_ssl_env()
+    return ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or certifi.where())
 
 
 def get_autobots_home() -> Path:

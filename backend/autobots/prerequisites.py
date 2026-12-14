@@ -6,18 +6,16 @@ import asyncio
 import platform
 import re
 import shutil
-import ssl
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import certifi
 import httpx
 import psutil
 
-from .config import ConfigManager
+from .config import ConfigManager, get_ssl_context
 from .llama_manager import LlamaManager
 from .ws_hub import WSHub
 
@@ -320,13 +318,16 @@ class PrerequisiteManager:
         return "16 GB+ Recommended"
 
     def _hf_headers(self) -> dict[str, str]:
+        headers = {"User-Agent": "Autobots/1.0"}
         tok = self.cfg_mgr.get_secret("HF_TOKEN").strip()
-        return {"Authorization": f"Bearer {tok}"} if tok else {}
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        return headers
 
     async def inspect_huggingface_models(self, repo_or_url: str) -> dict[str, Any]:
         info = self.parse_hf_input(repo_or_url)
         existing = {m["name"].lower(): m["path"] for m in self.llama_mgr.list_local_models()}
-        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        ssl_ctx = get_ssl_context()
         headers = self._hf_headers()
 
         if info["kind"] == "direct_file":
@@ -355,27 +356,26 @@ class PrerequisiteManager:
             }
 
         repo_id = info["repo_id"]
-        api_url = f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true"
+        api_url = f"https://huggingface.co/api/models/{repo_id}?blobs=true"
         async with httpx.AsyncClient(follow_redirects=True, timeout=20.0, verify=ssl_ctx, headers=headers) as client:
             resp = await client.get(api_url)
             if resp.status_code == 404:
                 raise ValueError(f"Hugging Face repository '{repo_id}' not found or private (add HF_TOKEN if gated).")
             if resp.status_code >= 400:
                 raise ValueError(f"Hugging Face API error: HTTP {resp.status_code}")
-            items = resp.json()
+            data = resp.json()
 
+        items = data.get("siblings") or [] if isinstance(data, dict) else []
         files: list[dict[str, Any]] = []
         for it in items:
-            if it.get("type") != "file":
-                continue
-            rpath = str(it.get("path") or "")
+            rpath = str(it.get("rfilename") or "")
             fn = Path(rpath).name
             low = fn.lower()
             if not low.endswith(".gguf"):
                 continue
             if low.startswith("ggml-vocab-") or "mmproj" in low or "clip" in low:
                 continue
-            size_bytes = int(it.get("size") or 0)
+            size_bytes = int(it.get("size") or (it.get("lfs") or {}).get("size") or 0)
             size_gb = round(size_bytes / (1024**3), 2)
             files.append(
                 {
@@ -432,7 +432,7 @@ class PrerequisiteManager:
         dest = self.cfg_mgr.models_dir / entry["filename"]
         part = self.cfg_mgr.models_dir / f"{entry['filename']}.part"
         try:
-            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            ssl_ctx = get_ssl_context()
             async with httpx.AsyncClient(
                 follow_redirects=True, timeout=None, verify=ssl_ctx, headers=self._hf_headers()
             ) as client:
@@ -592,7 +592,7 @@ class PrerequisiteManager:
             return {"ok": False, "error": "No TELEGRAM_BOT_TOKEN provided."}
         url = f"https://api.telegram.org/bot{tok}/getMe"
         try:
-            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            ssl_ctx = get_ssl_context()
             async with httpx.AsyncClient(timeout=10.0, verify=ssl_ctx) as client:
                 resp = await client.get(url)
                 data = resp.json()
