@@ -1,0 +1,370 @@
+"""Dual-Brain LLM Router supporting local llama.cpp and Google Gemini API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+import certifi
+import httpx
+
+from .config import ConfigManager
+from .llama_manager import LlamaManager
+
+
+@dataclass
+class ToolCallRequest:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class LLMResponse:
+    text: str
+    model_used: str
+    provider: str  # "local" | "gemini"
+    tool_calls: list[ToolCallRequest] = field(default_factory=list)
+    raw_usage: dict[str, Any] = field(default_factory=dict)
+
+
+def _extract_json_tool_calls(text: str, valid_tool_names: set[str]) -> tuple[str, list[ToolCallRequest]]:
+    """Fallback parser for small local GGUFs that emit JSON tool blocks in plain text."""
+    calls: list[ToolCallRequest] = []
+    cleaned = text
+    pattern = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+    for match in pattern.finditer(text):
+        try:
+            obj = json.loads(match.group(1))
+            name = obj.get("tool") or obj.get("name")
+            args = obj.get("arguments") or obj.get("args") or {}
+            if isinstance(name, str) and name in valid_tool_names and isinstance(args, dict):
+                calls.append(ToolCallRequest(id=f"tc_{uuid.uuid4().hex[:8]}", name=name, arguments=args))
+                cleaned = cleaned.replace(match.group(0), "").strip()
+        except Exception:
+            continue
+    return cleaned, calls
+
+
+class LLMRouter:
+    """Routes chat completions between local llama-server (with 8 GB RAM lock) and Gemini."""
+
+    def __init__(self, cfg_mgr: ConfigManager, llama_mgr: LlamaManager) -> None:
+        self.cfg_mgr = cfg_mgr
+        self.llama_mgr = llama_mgr
+        # Critical 8 GB Apple Silicon guardrail: serialize local llama-server calls
+        self._local_semaphore = asyncio.Semaphore(1)
+
+    async def choose_provider(
+        self,
+        policy: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        has_media: bool = False,
+        is_heartbeat: bool = False,
+        gemini_tier: str = "flash",
+    ) -> tuple[str, str]:
+        """Decide (provider, model_label) from policy and request shape."""
+        gemini_ready = bool(self.cfg_mgr.get_secret("GEMINI_API_KEY"))
+        local_ready = await self.llama_mgr.is_healthy()
+        gemini_model = (
+            self.cfg_mgr.config.default_gemini_pro
+            if gemini_tier == "pro"
+            else self.cfg_mgr.config.default_gemini_flash
+        )
+
+        p = (policy or "auto").lower()
+        if p == "local":
+            return ("local", "local/llama.cpp")
+        if p in ("gemini", "flash", "pro"):
+            tier_model = self.cfg_mgr.config.default_gemini_pro if p == "pro" else gemini_model
+            return ("gemini", tier_model)
+        if p == "fallback":
+            if local_ready:
+                return ("local", "local/llama.cpp")
+            if gemini_ready:
+                return ("gemini", gemini_model)
+            return ("local", "local/llama.cpp")
+
+        # "auto" hybrid smart routing
+        if has_media and gemini_ready:
+            return ("gemini", gemini_model)
+        if is_heartbeat and local_ready:
+            return ("local", "local/llama.cpp")
+
+        total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+        needs_heavy_reasoning = total_chars > 6000 or (tools and len(tools) > 4)
+        if needs_heavy_reasoning and gemini_ready:
+            return ("gemini", gemini_model)
+        if local_ready:
+            return ("local", "local/llama.cpp")
+        if gemini_ready:
+            return ("gemini", gemini_model)
+        raise RuntimeError(
+            "No LLM backend is available. Start llama-server or add GEMINI_API_KEY in Setup."
+        )
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        policy: str = "auto",
+        gemini_tier: str = "flash",
+        has_media: bool = False,
+        media_parts: list[dict[str, Any]] | None = None,
+        is_heartbeat: bool = False,
+        temperature: float = 0.4,
+    ) -> LLMResponse:
+        provider, model_name = await self.choose_provider(
+            policy=policy,
+            messages=messages,
+            tools=tools,
+            has_media=has_media,
+            is_heartbeat=is_heartbeat,
+            gemini_tier=gemini_tier,
+        )
+        try:
+            if provider == "local":
+                return await self._call_local(messages, tools or [], temperature)
+            return await self._call_gemini(
+                messages, tools or [], model_name, media_parts or [], temperature
+            )
+        except Exception:
+            # Automatic fallback if policy allows
+            if policy in ("auto", "fallback"):
+                other = "gemini" if provider == "local" else "local"
+                if other == "gemini" and self.cfg_mgr.get_secret("GEMINI_API_KEY"):
+                    fallback_model = self.cfg_mgr.config.default_gemini_flash
+                    return await self._call_gemini(
+                        messages, tools or [], fallback_model, media_parts or [], temperature
+                    )
+                if other == "local" and await self.llama_mgr.is_healthy():
+                    return await self._call_local(messages, tools or [], temperature)
+            raise
+
+    async def _call_local(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        temperature: float,
+    ) -> LLMResponse:
+        cfg = self.cfg_mgr.config
+        url = f"http://{cfg.llama_host}:{cfg.llama_port}/v1/chat/completions"
+
+        openai_messages = []
+        for m in messages:
+            role = m["role"]
+            if role == "tool":
+                openai_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": m.get("tool_call_id", "tc_0"),
+                        "content": str(m.get("content", "")),
+                    }
+                )
+            elif role == "assistant" and m.get("tool_calls"):
+                openai_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": m.get("content") or "",
+                        "tool_calls": [
+                            {
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": {
+                                    "name": tc["name"],
+                                    "arguments": json.dumps(tc.get("arguments", {})),
+                                },
+                            }
+                            for tc in m["tool_calls"]
+                        ],
+                    }
+                )
+            else:
+                openai_messages.append({"role": role, "content": str(m.get("content", ""))})
+
+        payload: dict[str, Any] = {
+            "model": "local-gguf",
+            "messages": openai_messages,
+            "temperature": temperature,
+        }
+        if tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "parameters": t["parameters"],
+                    },
+                }
+                for t in tools
+            ]
+            payload["tool_choice"] = "auto"
+
+        async with self._local_semaphore:
+            async with httpx.AsyncClient(timeout=120.0, verify=certifi.where()) as client:
+                resp = await client.post(url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+
+        choice = data["choices"][0]["message"]
+        content = (choice.get("content") or "").strip()
+        parsed_calls: list[ToolCallRequest] = []
+        for tc in choice.get("tool_calls") or []:
+            fn = tc.get("function", {})
+            raw_args = fn.get("arguments", "{}")
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            except Exception:
+                args = {}
+            parsed_calls.append(
+                ToolCallRequest(
+                    id=tc.get("id") or f"tc_{uuid.uuid4().hex[:8]}",
+                    name=fn.get("name", ""),
+                    arguments=args,
+                )
+            )
+
+        if not parsed_calls and tools and content:
+            valid_names = {t["name"] for t in tools}
+            content, parsed_calls = _extract_json_tool_calls(content, valid_names)
+
+        return LLMResponse(
+            text=content,
+            model_used=data.get("model") or "local/llama.cpp",
+            provider="local",
+            tool_calls=parsed_calls,
+            raw_usage=data.get("usage") or {},
+        )
+
+    async def _call_gemini(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        model_name: str,
+        media_parts: list[dict[str, Any]],
+        temperature: float,
+    ) -> LLMResponse:
+        key = self.cfg_mgr.get_secret("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+        from google import genai
+        from google.genai import types
+
+        system_parts: list[str] = []
+        contents: list[types.Content] = []
+        for idx, m in enumerate(messages):
+            role = m["role"]
+            text = str(m.get("content") or "")
+            if role == "system":
+                system_parts.append(text)
+            elif role == "user":
+                parts: list[types.Part] = [types.Part.from_text(text=text)]
+                if idx == len(messages) - 1 and media_parts:
+                    for mp in media_parts:
+                        parts.append(
+                            types.Part.from_bytes(data=mp["data"], mime_type=mp["mime_type"])
+                        )
+                contents.append(types.Content(role="user", parts=parts))
+            elif role == "assistant":
+                parts = []
+                if text:
+                    parts.append(types.Part.from_text(text=text))
+                for tc in m.get("tool_calls") or []:
+                    parts.append(
+                        types.Part.from_function_call(
+                            name=tc["name"], args=tc.get("arguments") or {}
+                        )
+                    )
+                if parts:
+                    contents.append(types.Content(role="model", parts=parts))
+            elif role == "tool":
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_function_response(
+                                name=m.get("name", "tool"),
+                                response={"result": text},
+                            )
+                        ],
+                    )
+                )
+
+        tool_decls = None
+        if tools:
+            decls = [
+                types.FunctionDeclaration(
+                    name=t["name"],
+                    description=t["description"],
+                    parameters_json_schema=t["parameters"],
+                )
+                for t in tools
+            ]
+            tool_decls = [types.Tool(function_declarations=decls)]
+
+        config = types.GenerateContentConfig(
+            temperature=temperature,
+            system_instruction="\n\n".join(system_parts) if system_parts else None,
+            tools=tool_decls,
+        )
+
+        def _invoke() -> Any:
+            client = genai.Client(api_key=key)
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+
+        resp = await asyncio.to_thread(_invoke)
+
+        text_chunks: list[str] = []
+        calls: list[ToolCallRequest] = []
+        for cand in resp.candidates or []:
+            if not cand.content or not cand.content.parts:
+                continue
+            for part in cand.content.parts:
+                if getattr(part, "text", None):
+                    text_chunks.append(part.text)
+                fc = getattr(part, "function_call", None)
+                if fc:
+                    args = dict(fc.args) if fc.args else {}
+                    calls.append(
+                        ToolCallRequest(
+                            id=f"tc_{uuid.uuid4().hex[:8]}",
+                            name=fc.name,
+                            arguments=args,
+                        )
+                    )
+
+        return LLMResponse(
+            text="\n".join(text_chunks).strip(),
+            model_used=model_name,
+            provider="gemini",
+            tool_calls=calls,
+        )
+
+    async def embed(self, text: str) -> list[float] | None:
+        """Compute local embedding via llama-server if available; returns None otherwise."""
+        if not await self.llama_mgr.is_healthy():
+            return None
+        cfg = self.cfg_mgr.config
+        url = f"http://{cfg.llama_host}:{cfg.llama_port}/v1/embeddings"
+        try:
+            async with self._local_semaphore:
+                async with httpx.AsyncClient(timeout=15.0, verify=certifi.where()) as client:
+                    resp = await client.post(url, json={"input": text, "model": "embed"})
+                    if resp.status_code != 200:
+                        return None
+                    data = resp.json()
+                    vec = data["data"][0]["embedding"]
+                    return [float(x) for x in vec]
+        except Exception:
+            return None

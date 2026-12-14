@@ -1,0 +1,660 @@
+"""FastAPI REST + WebSocket backend for Autobots Bot Studio."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import __author__, __version__
+from .agent_loop import AgentRunner
+from .approvals import ApprovalManager
+from .bot_registry import BotRegistry
+from .config import ConfigManager, get_autobots_home, get_repo_root
+from .custom_studio import CustomStudioManager, generate_tool_code
+from .db import Database
+from .library.curated_skills import CuratedSkillManager
+from .library.curated_tools import ToolRegistry
+from .llama_manager import LlamaManager
+from .llm_router import LLMRouter
+from .memory import MemoryManager
+from .prerequisites import PrerequisiteManager
+from .scheduler import ProactiveScheduler
+from .swarm import SwarmOrchestrator
+from .telegram_gateway import TelegramGateway
+from .ws_hub import WSHub
+
+
+class BotCreateReq(BaseModel):
+    name: str
+    role: str
+    avatar: str = "🤖"
+    description: str = ""
+    model_policy: str = "auto"
+    gemini_tier: str = "flash"
+    enabled_tools: list[str] = Field(default_factory=list)
+    enabled_skills: list[str] = Field(default_factory=list)
+    heartbeat_minutes: int = 0
+    telegram_topic_id: int | None = None
+    active: bool = True
+    files: dict[str, str] | None = None
+
+
+class BotUpdateReq(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    avatar: str | None = None
+    description: str | None = None
+    model_policy: str | None = None
+    gemini_tier: str | None = None
+    enabled_tools: list[str] | None = None
+    enabled_skills: list[str] | None = None
+    heartbeat_minutes: int | None = None
+    telegram_topic_id: int | None = None
+    active: bool | None = None
+
+
+class MarkdownUpdateReq(BaseModel):
+    content: str
+
+
+class ChatReq(BaseModel):
+    message: str
+    session_id: str | None = None
+    policy_override: str | None = None
+
+
+class SwarmStartReq(BaseModel):
+    goal: str
+    coordinator_bot_id: str = "optimus"
+    worker_bot_ids: list[str] | None = None
+    max_steps: int = 12
+
+
+class LlamaStartReq(BaseModel):
+    model_path: str | None = None
+    ctx_size: int | None = None
+    gpu_layers: int | None = None
+    port: int | None = None
+
+
+class GuidedSkillReq(BaseModel):
+    name: str
+    description: str
+    triggers: str = ""
+    recommended_tools: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    examples: str = ""
+    category: str = "Custom"
+    assign_bots: list[str] = Field(default_factory=list)
+
+
+class DraftSkillReq(BaseModel):
+    idea: str
+
+
+class GuidedToolBuildReq(BaseModel):
+    name: str
+    description: str
+    template_kind: str = "python"  # python | cli | http
+    risk_level: str = "requires_approval"
+    category: str = "Custom"
+    params: list[dict[str, Any]] = Field(default_factory=list)
+    cli_command: str = ""
+    http_url: str = ""
+    http_method: str = "GET"
+    python_body: str = ""
+    assign_bots: list[str] = Field(default_factory=list)
+
+
+class ToolDryRunReq(BaseModel):
+    source_code: str
+    test_args: dict[str, Any] = Field(default_factory=dict)
+
+
+class ImportSkillConfirmReq(BaseModel):
+    slug: str
+    content: str
+    assign_bots: list[str] = Field(default_factory=list)
+
+
+class ImportToolConfirmReq(BaseModel):
+    tool_name: str
+    source_code: str
+    assign_bots: list[str] = Field(default_factory=list)
+
+
+class MemoryAddReq(BaseModel):
+    bot_id: str = "shared"
+    content: str
+    tags: str = ""
+    importance: int = 6
+
+
+class CronCreateReq(BaseModel):
+    bot_id: str
+    name: str
+    cron_expr: str
+    prompt: str
+
+
+class CronToggleReq(BaseModel):
+    enabled: bool
+
+
+class SettingsUpdateReq(BaseModel):
+    config: dict[str, Any] = Field(default_factory=dict)
+    secrets: dict[str, str] = Field(default_factory=dict)
+    restart_telegram: bool = False
+
+
+class PrereqTestReq(BaseModel):
+    value: str | None = None
+
+
+class AutobotsRuntime:
+    """Dependency container for all Autobots subsystems."""
+
+    def __init__(self, home: Path | None = None) -> None:
+        self.cfg_mgr = ConfigManager(home or get_autobots_home())
+        self.db = Database(self.cfg_mgr.home / "autobots.db")
+        self.ws_hub = WSHub()
+        self.llama_mgr = LlamaManager(self.cfg_mgr)
+        self.prereq_mgr = PrerequisiteManager(self.cfg_mgr, self.llama_mgr, self.ws_hub)
+        self.router = LLMRouter(self.cfg_mgr, self.llama_mgr)
+        self.memory = MemoryManager(self.db, self.router)
+        self.approvals = ApprovalManager(self.db, self.ws_hub)
+        self.bots = BotRegistry(self.cfg_mgr)
+        self.skills = CuratedSkillManager(self.cfg_mgr)
+        self.tools = ToolRegistry(self.cfg_mgr, self.db, self.memory, self.approvals)
+        self.studio = CustomStudioManager(self.cfg_mgr, self.skills, self.router)
+        self.runner = AgentRunner(
+            self.cfg_mgr,
+            self.db,
+            self.bots,
+            self.skills,
+            self.tools,
+            self.memory,
+            self.router,
+            self.ws_hub,
+        )
+        self.swarm = SwarmOrchestrator(
+            self.db, self.bots, self.runner, self.router, self.ws_hub
+        )
+        self.scheduler = ProactiveScheduler(
+            self.db, self.bots, self.runner, self.llama_mgr, self.ws_hub
+        )
+        self.telegram = TelegramGateway(
+            self.cfg_mgr,
+            self.bots,
+            self.runner,
+            self.swarm,
+            self.approvals,
+            self.llama_mgr,
+            self.memory,
+            self.skills,
+            self.scheduler,
+        )
+
+    async def startup(self, start_background: bool = True) -> None:
+        await self.db.connect()
+        if start_background:
+            self.scheduler.start()
+            if self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN"):
+                await self.telegram.start()
+
+    async def shutdown(self) -> None:
+        await self.telegram.stop()
+        await self.scheduler.stop()
+        await self.llama_mgr.stop()
+        await self.db.close()
+
+
+def create_app(home: Path | None = None, start_background: bool = True) -> FastAPI:
+    rt = AutobotsRuntime(home=home)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await rt.startup(start_background=start_background)
+        yield
+        await rt.shutdown()
+
+    app = FastAPI(
+        title="Autobots",
+        version=__version__,
+        description="Hybrid local llama.cpp + Gemini multi-agent & Telegram platform by Dr. Timothy Tok",
+        lifespan=lifespan,
+    )
+    app.state.rt = rt
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket) -> None:
+        await rt.ws_hub.connect(ws)
+        try:
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            await rt.ws_hub.disconnect(ws)
+
+    # ── Health & System ───────────────────────────────────────────────────
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "name": "Autobots",
+            "version": __version__,
+            "author": __author__,
+            "home": str(rt.cfg_mgr.home),
+            "telegram": rt.telegram.status,
+            "llama": await rt.llama_mgr.status(),
+        }
+
+    # ── Prerequisites & Downloads ─────────────────────────────────────────
+
+    @app.get("/api/prerequisites")
+    async def get_prerequisites() -> dict[str, Any]:
+        return await rt.prereq_mgr.check_all()
+
+    @app.post("/api/prerequisites/install-llama")
+    async def install_llama() -> dict[str, Any]:
+        return await rt.prereq_mgr.install_llama_cpp()
+
+    @app.post("/api/prerequisites/download-model/{catalog_id}")
+    async def download_model(catalog_id: str) -> dict[str, Any]:
+        try:
+            return rt.prereq_mgr.start_model_download(catalog_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/prerequisites/cancel-download/{catalog_id}")
+    async def cancel_download(catalog_id: str) -> dict[str, Any]:
+        return rt.prereq_mgr.cancel_model_download(catalog_id)
+
+    @app.post("/api/prerequisites/test-gemini")
+    async def test_gemini(req: PrereqTestReq) -> dict[str, Any]:
+        return await rt.prereq_mgr.test_gemini(req.value)
+
+    @app.post("/api/prerequisites/test-telegram")
+    async def test_telegram(req: PrereqTestReq) -> dict[str, Any]:
+        return await rt.prereq_mgr.test_telegram(req.value)
+
+    # ── Local llama-server Manager ────────────────────────────────────────
+
+    @app.get("/api/llama/status")
+    async def llama_status() -> dict[str, Any]:
+        return await rt.llama_mgr.status()
+
+    @app.get("/api/llama/models")
+    async def llama_models() -> dict[str, Any]:
+        return {"models": rt.llama_mgr.list_local_models()}
+
+    @app.post("/api/llama/start")
+    async def llama_start(req: LlamaStartReq) -> dict[str, Any]:
+        try:
+            return await rt.llama_mgr.start(
+                model_path=req.model_path,
+                ctx_size=req.ctx_size,
+                gpu_layers=req.gpu_layers,
+                port=req.port,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/llama/stop")
+    async def llama_stop() -> dict[str, Any]:
+        return await rt.llama_mgr.stop()
+
+    # ── Bots CRUD & Chat ──────────────────────────────────────────────────
+
+    @app.get("/api/bots")
+    async def list_bots() -> dict[str, Any]:
+        return {"bots": rt.bots.list_bots()}
+
+    @app.get("/api/bots/{bot_id}")
+    async def get_bot(bot_id: str) -> dict[str, Any]:
+        b = rt.bots.get_bot(bot_id)
+        if not b:
+            raise HTTPException(status_code=404, detail="Bot not found")
+        return b
+
+    @app.post("/api/bots")
+    async def create_bot(req: BotCreateReq) -> dict[str, Any]:
+        try:
+            return rt.bots.create_bot(req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.put("/api/bots/{bot_id}")
+    async def update_bot(bot_id: str, req: BotUpdateReq) -> dict[str, Any]:
+        try:
+            return rt.bots.update_bot(bot_id, req.model_dump(exclude_none=True))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.put("/api/bots/{bot_id}/files/{filename}")
+    async def update_bot_file(bot_id: str, filename: str, req: MarkdownUpdateReq) -> dict[str, Any]:
+        try:
+            return rt.bots.update_markdown_file(bot_id, filename, req.content)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/bots/{bot_id}/duplicate")
+    async def duplicate_bot(bot_id: str, req: dict[str, str]) -> dict[str, Any]:
+        try:
+            return rt.bots.duplicate_bot(bot_id, req.get("name", f"{bot_id}-copy"))
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/bots/{bot_id}")
+    async def delete_bot(bot_id: str) -> dict[str, Any]:
+        try:
+            rt.bots.delete_bot(bot_id)
+            return {"deleted": bot_id}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/sessions")
+    async def list_sessions(bot_id: str | None = None) -> dict[str, Any]:
+        return {"sessions": await rt.db.list_sessions(bot_id=bot_id)}
+
+    @app.get("/api/sessions/{session_id}/messages")
+    async def list_messages(session_id: str) -> dict[str, Any]:
+        return {"messages": await rt.db.list_messages(session_id, limit=80)}
+
+    @app.post("/api/bots/{bot_id}/chat")
+    async def chat_with_bot(bot_id: str, req: ChatReq) -> dict[str, Any]:
+        try:
+            return await rt.runner.run_turn(
+                bot_id=bot_id,
+                user_message=req.message,
+                channel="web",
+                session_id=req.session_id,
+                policy_override=req.policy_override,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # ── Swarm & Approvals ─────────────────────────────────────────────────
+
+    @app.get("/api/swarm")
+    async def list_swarms() -> dict[str, Any]:
+        return {"runs": await rt.swarm.list_runs()}
+
+    @app.get("/api/swarm/{run_id}")
+    async def get_swarm(run_id: str) -> dict[str, Any]:
+        run = await rt.swarm.get_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Swarm run not found")
+        return run
+
+    @app.post("/api/swarm")
+    async def start_swarm(req: SwarmStartReq) -> dict[str, Any]:
+        return await rt.swarm.start_swarm(
+            goal=req.goal,
+            coordinator_bot_id=req.coordinator_bot_id,
+            worker_bot_ids=req.worker_bot_ids,
+            max_steps=req.max_steps,
+            source_channel="web",
+        )
+
+    @app.post("/api/swarm/{run_id}/stop")
+    async def stop_swarm(run_id: str) -> dict[str, Any]:
+        try:
+            return await rt.swarm.stop_swarm(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/approvals")
+    async def list_approvals(status: str | None = None) -> dict[str, Any]:
+        return {"approvals": await rt.approvals.list_approvals(status=status)}
+
+    @app.post("/api/approvals/{approval_id}/approve")
+    async def approve_action(approval_id: str) -> dict[str, Any]:
+        try:
+            return await rt.approvals.resolve(approval_id, approved=True, resolved_by="web")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/approvals/{approval_id}/deny")
+    async def deny_action(approval_id: str) -> dict[str, Any]:
+        try:
+            return await rt.approvals.resolve(approval_id, approved=False, resolved_by="web")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/tool-runs")
+    async def list_tool_runs(bot_id: str | None = None) -> dict[str, Any]:
+        return {"tool_runs": await rt.db.list_tool_runs(bot_id=bot_id)}
+
+    # ── Curated Library & Custom Studio (No External OpenClaw Downloads) ──
+
+    @app.get("/api/library")
+    async def get_library() -> dict[str, Any]:
+        return {
+            "tools": rt.tools.list_all_tools(),
+            "skills": rt.skills.list_all_skills(),
+            "external_openclaw_download_enabled": False,
+        }
+
+    def _assign_to_bots(bot_ids: list[str], field: str, item_name: str) -> None:
+        for bid in bot_ids:
+            bot = rt.bots.get_bot(bid)
+            if not bot:
+                continue
+            cur = list(bot.get(field) or [])
+            if item_name not in cur:
+                cur.append(item_name)
+                rt.bots.update_bot(bid, {field: cur})
+
+    @app.post("/api/studio/import/skill/preview")
+    async def preview_import_skill(file: UploadFile = File(...)) -> dict[str, Any]:
+        raw = await file.read()
+        try:
+            return rt.studio.preview_import_skill(file.filename or "SKILL.md", raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/studio/import/skill/confirm")
+    async def confirm_import_skill(req: ImportSkillConfirmReq) -> dict[str, Any]:
+        sk = rt.studio.confirm_import_skill(req.slug, req.content)
+        _assign_to_bots(req.assign_bots, "enabled_skills", sk["slug"])
+        return sk
+
+    @app.post("/api/studio/import/tool/preview")
+    async def preview_import_tool(file: UploadFile = File(...)) -> dict[str, Any]:
+        raw = (await file.read()).decode("utf-8", errors="replace")
+        try:
+            return rt.studio.preview_import_tool(file.filename or "custom_tool.py", raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/studio/import/tool/confirm")
+    async def confirm_import_tool(req: ImportToolConfirmReq) -> dict[str, Any]:
+        try:
+            res = rt.studio.confirm_import_tool(req.tool_name, req.source_code)
+            _assign_to_bots(req.assign_bots, "enabled_tools", res["name"])
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/studio/skills/create")
+    async def create_guided_skill(req: GuidedSkillReq) -> dict[str, Any]:
+        sk = rt.studio.create_guided_skill(
+            name=req.name,
+            description=req.description,
+            triggers=req.triggers,
+            recommended_tools=req.recommended_tools,
+            steps=req.steps,
+            examples=req.examples,
+            category=req.category,
+        )
+        _assign_to_bots(req.assign_bots, "enabled_skills", sk["slug"])
+        return sk
+
+    @app.post("/api/studio/skills/draft-ai")
+    async def draft_skill_ai(req: DraftSkillReq) -> dict[str, Any]:
+        try:
+            return await rt.studio.draft_skill_with_ai(req.idea)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/studio/tools/generate")
+    async def generate_tool_preview(req: GuidedToolBuildReq) -> dict[str, Any]:
+        code = generate_tool_code(
+            name=req.name,
+            description=req.description,
+            template_kind=req.template_kind,
+            risk_level=req.risk_level,
+            params=req.params,
+            category=req.category,
+            cli_command=req.cli_command,
+            http_url=req.http_url,
+            http_method=req.http_method,
+            python_body=req.python_body,
+        )
+        return rt.studio.preview_import_tool(f"{req.name}.py", code)
+
+    @app.post("/api/studio/tools/dry-run")
+    async def dry_run_tool(req: ToolDryRunReq) -> dict[str, Any]:
+        return await rt.studio.dry_run_tool(req.source_code, req.test_args)
+
+    @app.delete("/api/studio/skills/{slug}")
+    async def delete_custom_skill(slug: str) -> dict[str, Any]:
+        try:
+            rt.studio.delete_custom_skill(slug)
+            return {"deleted": slug}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.delete("/api/studio/tools/{tool_name}")
+    async def delete_custom_tool(tool_name: str) -> dict[str, Any]:
+        try:
+            rt.studio.delete_custom_tool(tool_name)
+            return {"deleted": tool_name}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    # ── Memory & Cron ─────────────────────────────────────────────────────
+
+    @app.get("/api/memory")
+    async def search_memory(bot_id: str | None = None, query: str = "") -> dict[str, Any]:
+        if query.strip():
+            items = await rt.memory.recall(bot_id or "shared", query, limit=30)
+        else:
+            items = await rt.memory.list_memories(bot_id=bot_id, limit=100)
+        return {"memories": items}
+
+    @app.post("/api/memory")
+    async def add_memory(req: MemoryAddReq) -> dict[str, Any]:
+        return await rt.memory.remember(
+            bot_id=req.bot_id,
+            content=req.content,
+            tags=req.tags,
+            importance=req.importance,
+        )
+
+    @app.delete("/api/memory/{memory_id}")
+    async def delete_memory(memory_id: str) -> dict[str, Any]:
+        await rt.memory.delete_memory(memory_id)
+        return {"deleted": memory_id}
+
+    @app.get("/api/cron")
+    async def list_cron() -> dict[str, Any]:
+        return {"jobs": await rt.scheduler.list_jobs()}
+
+    @app.post("/api/cron")
+    async def create_cron(req: CronCreateReq) -> dict[str, Any]:
+        try:
+            return await rt.scheduler.create_job(req.bot_id, req.name, req.cron_expr, req.prompt)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/cron/{job_id}/toggle")
+    async def toggle_cron(job_id: str, req: CronToggleReq) -> dict[str, Any]:
+        try:
+            return await rt.scheduler.toggle_job(job_id, req.enabled)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/cron/{job_id}/run")
+    async def run_cron(job_id: str) -> dict[str, Any]:
+        try:
+            return await rt.scheduler.run_job_now(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.delete("/api/cron/{job_id}")
+    async def delete_cron(job_id: str) -> dict[str, Any]:
+        await rt.scheduler.delete_job(job_id)
+        return {"deleted": job_id}
+
+    # ── Settings & Documentation ──────────────────────────────────────────
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        return {
+            "config": rt.cfg_mgr.config.model_dump(),
+            "secrets": rt.cfg_mgr.get_masked_secrets(),
+            "telegram": rt.telegram.status,
+            "author": __author__,
+            "version": __version__,
+        }
+
+    @app.put("/api/settings")
+    async def update_settings(req: SettingsUpdateReq) -> dict[str, Any]:
+        if req.config:
+            rt.cfg_mgr.save_config(req.config)
+        if req.secrets:
+            rt.cfg_mgr.set_secrets(req.secrets)
+        if req.restart_telegram or "TELEGRAM_BOT_TOKEN" in req.secrets:
+            await rt.telegram.start()
+        return await get_settings()
+
+    @app.get("/api/docs/{slug}")
+    async def get_doc(slug: str) -> dict[str, Any]:
+        root = get_repo_root()
+        doc_map = {
+            "readme": root / "README.md",
+            "prerequisites": root / "docs" / "PREREQUISITES.md",
+            "user-guide": root / "docs" / "USER_GUIDE.md",
+            "custom-tools": root / "docs" / "CUSTOM_TOOLS_AND_SKILLS_GUIDE.md",
+        }
+        path = doc_map.get(slug)
+        if not path or not path.exists():
+            raise HTTPException(status_code=404, detail="Documentation page not found")
+        return {"slug": slug, "title": path.name, "content": path.read_text(encoding="utf-8")}
+
+    # ── Static Frontend SPA Mount ─────────────────────────────────────────
+    dist_dir = get_repo_root() / "frontend" / "dist"
+    if dist_dir.is_dir():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str) -> Any:
+            if full_path.startswith(("api/", "ws")):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = dist_dir / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(dist_dir / "index.html")
+
+    return app

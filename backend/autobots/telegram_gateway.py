@@ -1,0 +1,587 @@
+"""Async Telegram Gateway with allowlist security, /swarm, @bot routing, Topics, and Approve/Deny."""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+from typing import Any
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from .agent_loop import AgentRunner
+from .approvals import ApprovalManager
+from .bot_registry import BotRegistry
+from .config import ConfigManager
+from .library.curated_skills import CuratedSkillManager
+from .llama_manager import LlamaManager
+from .memory import MemoryManager
+from .scheduler import ProactiveScheduler
+from .swarm import SwarmOrchestrator
+
+
+def _chunk_text(text: str, limit: int = 3900) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    cur = text
+    while cur:
+        if len(cur) <= limit:
+            chunks.append(cur)
+            break
+        split_at = cur.rfind("\n", 0, limit)
+        if split_at <= 0:
+            split_at = limit
+        chunks.append(cur[:split_at])
+        cur = cur[split_at:].lstrip("\n")
+    return chunks
+
+
+class TelegramGateway:
+    """Connects Telegram chats and Forum Topics to the Autobots fleet."""
+
+    def __init__(
+        self,
+        cfg_mgr: ConfigManager,
+        bots: BotRegistry,
+        runner: AgentRunner,
+        swarm: SwarmOrchestrator,
+        approvals: ApprovalManager,
+        llama_mgr: LlamaManager,
+        memory: MemoryManager,
+        skills: CuratedSkillManager,
+        scheduler: ProactiveScheduler,
+    ) -> None:
+        self.cfg_mgr = cfg_mgr
+        self.bots = bots
+        self.runner = runner
+        self.swarm = swarm
+        self.approvals = approvals
+        self.llama_mgr = llama_mgr
+        self.memory = memory
+        self.skills = skills
+        self.scheduler = scheduler
+
+        self._app: Application | None = None
+        self._active_bot_by_chat: dict[str, str] = {}
+        self._last_owner_chat_id: int | None = None
+        self._running = False
+        self._last_error = ""
+        self._bot_username = ""
+
+    @property
+    def status(self) -> dict[str, Any]:
+        return {
+            "running": self._running,
+            "username": self._bot_username,
+            "error": self._last_error,
+            "allowed_user_ids": self.cfg_mgr.config.telegram_allowed_user_ids,
+        }
+
+    def _is_authorized(self, user_id: int | None) -> bool:
+        if user_id is None:
+            return False
+        allow = self.cfg_mgr.config.telegram_allowed_user_ids
+        return bool(allow and user_id in allow)
+
+    def _resolve_target_bot(
+        self, chat_id: int, thread_id: int | None, text: str
+    ) -> tuple[str, str]:
+        # 1. Explicit @botname prefix
+        stripped = text.strip()
+        if stripped.startswith("@"):
+            parts = stripped.split(None, 1)
+            candidate = parts[0][1:].lower()
+            if self.bots.get_bot(candidate):
+                rem = parts[1] if len(parts) > 1 else ""
+                return candidate, rem
+
+        # 2. Telegram Forum Topic mapping
+        if thread_id is not None:
+            mapped = self.cfg_mgr.config.telegram_topic_map.get(str(thread_id))
+            if mapped and self.bots.get_bot(mapped):
+                return mapped, stripped
+
+        # 3. Chat's selected /use bot or default bot
+        active = self._active_bot_by_chat.get(str(chat_id)) or self.cfg_mgr.config.default_bot_id
+        if not self.bots.get_bot(active):
+            all_b = self.bots.list_bots()
+            active = all_b[0]["id"] if all_b else "optimus"
+        return active, stripped
+
+    async def start(self) -> None:
+        token = self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN").strip()
+        if not token:
+            self._running = False
+            self._last_error = "No TELEGRAM_BOT_TOKEN configured."
+            return
+        await self.stop()
+        try:
+            app = Application.builder().token(token).build()
+            app.add_handler(CommandHandler("start", self._cmd_start))
+            app.add_handler(CommandHandler("help", self._cmd_help))
+            app.add_handler(CommandHandler("pair", self._cmd_pair))
+            app.add_handler(CommandHandler("bots", self._cmd_bots))
+            app.add_handler(CommandHandler("use", self._cmd_use))
+            app.add_handler(CommandHandler("newbot", self._cmd_newbot))
+            app.add_handler(CommandHandler("model", self._cmd_model))
+            app.add_handler(CommandHandler("status", self._cmd_status))
+            app.add_handler(CommandHandler("swarm", self._cmd_swarm))
+            app.add_handler(CommandHandler("swarm_status", self._cmd_swarm_status))
+            app.add_handler(CommandHandler("swarm_stop", self._cmd_swarm_stop))
+            app.add_handler(CommandHandler("delegate", self._cmd_delegate))
+            app.add_handler(CommandHandler("memory", self._cmd_memory))
+            app.add_handler(CommandHandler("skills", self._cmd_skills))
+            app.add_handler(CommandHandler("cron", self._cmd_cron))
+            app.add_handler(CallbackQueryHandler(self._on_callback))
+            app.add_handler(
+                MessageHandler(
+                    (filters.TEXT | filters.PHOTO | filters.Document.ALL | filters.VOICE)
+                    & ~filters.COMMAND,
+                    self._on_message,
+                )
+            )
+
+            await app.initialize()
+            me = await app.bot.get_me()
+            self._bot_username = me.username or ""
+            await app.start()
+            assert app.updater is not None
+            await app.updater.start_polling(drop_pending_updates=True)
+            self._app = app
+            self._running = True
+            self._last_error = ""
+
+            self.approvals.set_telegram_notifier(self._notify_approval)
+            self.swarm.set_completion_callback(self._notify_swarm_done)
+            self.scheduler.set_notifier(self._notify_scheduler)
+        except Exception as exc:
+            self._running = False
+            self._last_error = str(exc)
+
+    async def stop(self) -> None:
+        if self._app is not None:
+            try:
+                if self._app.updater and self._app.updater.running:
+                    await self._app.updater.stop()
+                await self._app.stop()
+                await self._app.shutdown()
+            except Exception:
+                pass
+            self._app = None
+        self._running = False
+
+    async def send_owner_message(self, text: str, chat_id: int | None = None) -> None:
+        if not self._app or not self._running:
+            return
+        targets = (
+            [chat_id]
+            if chat_id
+            else ([self._last_owner_chat_id] if self._last_owner_chat_id else self.cfg_mgr.config.telegram_allowed_user_ids)
+        )
+        for tid in targets:
+            if not tid:
+                continue
+            for chunk in _chunk_text(text):
+                try:
+                    await self._app.bot.send_message(chat_id=tid, text=chunk)
+                except Exception:
+                    pass
+
+    async def _notify_approval(self, record: dict[str, Any]) -> None:
+        if not self._app or not self._running:
+            return
+        targets = (
+            [self._last_owner_chat_id]
+            if self._last_owner_chat_id
+            else self.cfg_mgr.config.telegram_allowed_user_ids
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("Approve", callback_data=f"approve:{record['id']}"),
+                    InlineKeyboardButton("Deny", callback_data=f"deny:{record['id']}"),
+                ]
+            ]
+        )
+        msg = (
+            f"⚠️ Approval Requested by @{record['bot_id']}\n"
+            f"Tool: {record['tool_name']}\n"
+            f"Reason: {record['reason']}\n"
+            f"Args: {record['arguments_json'][:700]}"
+        )
+        for tid in targets:
+            if not tid:
+                continue
+            try:
+                await self._app.bot.send_message(chat_id=tid, text=msg, reply_markup=kb)
+            except Exception:
+                pass
+
+    async def _notify_swarm_done(self, run: dict[str, Any]) -> None:
+        if run.get("source_channel") != "telegram":
+            return
+        chat_id = int(run["source_chat_id"]) if run.get("source_chat_id") else None
+        msg = f"🛸 Swarm {run['id']} ({run['status']})\nGoal: {run['goal']}\n\n{run.get('final_summary', '')}"
+        await self.send_owner_message(msg, chat_id=chat_id)
+
+    async def _notify_scheduler(self, _bot_id: str, msg: str) -> None:
+        await self.send_owner_message(msg)
+
+    async def _guard(self, update: Update) -> bool:
+        user = update.effective_user
+        chat = update.effective_chat
+        if user and self._is_authorized(user.id):
+            if chat:
+                self._last_owner_chat_id = chat.id
+            return True
+        if update.effective_message:
+            uid = user.id if user else "unknown"
+            if not self.cfg_mgr.config.telegram_allowed_user_ids:
+                code = self.cfg_mgr.config.telegram_pairing_code
+                if not code:
+                    code = secrets.token_hex(3).upper()
+                    self.cfg_mgr.save_config({"telegram_pairing_code": code})
+                await update.effective_message.reply_text(
+                    f"Autobots pairing required.\nYour Telegram User ID: {uid}\n"
+                    f"Either add {uid} in Autobots Settings or run:\n/pair {code}"
+                )
+            else:
+                await update.effective_message.reply_text(
+                    f"Unauthorized Telegram User ID ({uid}). Add your ID in Autobots Settings."
+                )
+        return False
+
+    async def _cmd_pair(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        msg = update.effective_message
+        if not user or not msg:
+            return
+        expected = self.cfg_mgr.config.telegram_pairing_code
+        provided = " ".join(context.args).strip().upper()
+        if expected and provided == expected:
+            ids = list(set([*self.cfg_mgr.config.telegram_allowed_user_ids, user.id]))
+            self.cfg_mgr.save_config({"telegram_allowed_user_ids": ids, "telegram_pairing_code": ""})
+            self._last_owner_chat_id = update.effective_chat.id if update.effective_chat else user.id
+            await msg.reply_text(f"Paired! User ID {user.id} is now authorized. Send /help to begin.")
+        else:
+            await msg.reply_text("Invalid pairing code.")
+
+    async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        await self._cmd_help(update, context)
+
+    async def _cmd_help(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        help_text = (
+            "🤖 Autobots Command Center (by Dr. Timothy Tok)\n\n"
+            "• Chat normally to talk to your active bot, or prefix @botname <msg>\n"
+            "• /bots — List all configured Autobots\n"
+            "• /use <bot_id> — Switch active bot in this chat\n"
+            "• /newbot <name> | <role> — Create a new bot\n"
+            "• /model <local|flash|pro|auto|fallback> — Switch active bot routing\n"
+            "• /status — System RAM, llama-server & fleet status\n"
+            "• /swarm <goal> — Launch multi-agent Coordinator + Workers\n"
+            "• /swarm_status [run_id] — Inspect swarm runs\n"
+            "• /swarm_stop <run_id> — Stop a running swarm\n"
+            "• /delegate <bot_id> <task> — Direct task handoff\n"
+            "• /memory <query> — Search persistent FTS5 memory\n"
+            "• /skills — List enabled curated & custom skills\n"
+            "• /cron — List scheduled cron jobs"
+        )
+        if update.effective_message:
+            await update.effective_message.reply_text(help_text)
+
+    async def _cmd_bots(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        chat_id = update.effective_chat.id if update.effective_chat else 0
+        active = self._active_bot_by_chat.get(str(chat_id), self.cfg_mgr.config.default_bot_id)
+        lines = []
+        for b in self.bots.list_bots():
+            mark = "👉 " if b["id"] == active else ""
+            lines.append(f"{mark}{b['avatar']} @{b['id']} — {b['role']} [{b['model_policy']}]")
+        if update.effective_message:
+            await update.effective_message.reply_text("\n".join(lines) or "No bots found.")
+
+    async def _cmd_use(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        if not context.args:
+            await msg.reply_text("Usage: /use <bot_id>")
+            return
+        target = context.args[0].lstrip("@").lower()
+        bot = self.bots.get_bot(target)
+        if not bot:
+            await msg.reply_text(f"Bot '{target}' not found. Run /bots to see available bots.")
+            return
+        chat_id = str(update.effective_chat.id if update.effective_chat else 0)
+        self._active_bot_by_chat[chat_id] = bot["id"]
+        await msg.reply_text(f"Active bot switched to {bot['avatar']} @{bot['id']} ({bot['model_policy']}).")
+
+    async def _cmd_newbot(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        raw = " ".join(context.args).strip()
+        if not raw:
+            await msg.reply_text("Usage: /newbot <name> | <role>")
+            return
+        if "|" in raw:
+            name, role = [p.strip() for p in raw.split("|", 1)]
+        else:
+            name, role = raw, "General AI Assistant"
+        try:
+            bot = self.bots.create_bot(
+                {
+                    "name": name,
+                    "role": role,
+                    "model_policy": "auto",
+                    "enabled_tools": ["memory_recall", "memory_store", "web_search", "file_read"],
+                }
+            )
+            await msg.reply_text(f"Created {bot['avatar']} @{bot['id']} ({bot['role']}). Use /use {bot['id']} to chat.")
+        except Exception as exc:
+            await msg.reply_text(f"Could not create bot: {exc}")
+
+    async def _cmd_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        if not context.args:
+            await msg.reply_text("Usage: /model <local|flash|pro|auto|fallback>")
+            return
+        choice = context.args[0].lower()
+        chat_id = str(update.effective_chat.id if update.effective_chat else 0)
+        bot_id = self._active_bot_by_chat.get(chat_id, self.cfg_mgr.config.default_bot_id)
+        if choice in ("flash", "pro"):
+            self.bots.update_bot(bot_id, {"model_policy": "gemini", "gemini_tier": choice})
+        elif choice in ("local", "gemini", "auto", "fallback"):
+            self.bots.update_bot(bot_id, {"model_policy": choice})
+        else:
+            await msg.reply_text("Choose one of: local, flash, pro, auto, fallback")
+            return
+        await msg.reply_text(f"Updated @{bot_id} routing to: {choice}")
+
+    async def _cmd_status(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        st = await self.llama_mgr.status()
+        runs = await self.swarm.list_runs(limit=5)
+        running_swarms = sum(1 for r in runs if r["status"] == "running")
+        gem = "configured" if self.cfg_mgr.get_secret("GEMINI_API_KEY") else "missing"
+        txt = (
+            f"📊 Autobots Status\n"
+            f"• Local llama-server: {'ONLINE' if st['healthy'] else 'OFFLINE'} (port {st['port']}, RAM {st['process_ram_mb']} MB)\n"
+            f"• Mac RAM: {st['system_ram_used_pct']}% used ({st['system_ram_available_gb']} GB free / {st['system_ram_total_gb']} GB)\n"
+            f"• Gemini API: {gem}\n"
+            f"• Registered Bots: {len(self.bots.list_bots())}\n"
+            f"• Active Swarms: {running_swarms}"
+        )
+        if update.effective_message:
+            await update.effective_message.reply_text(txt)
+
+    async def _cmd_swarm(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        goal = " ".join(context.args).strip()
+        if not goal:
+            await msg.reply_text("Usage: /swarm <goal description>")
+            return
+        chat_id = str(update.effective_chat.id if update.effective_chat else "")
+        run = await self.swarm.start_swarm(
+            goal=goal,
+            coordinator_bot_id="optimus",
+            source_channel="telegram",
+            source_chat_id=chat_id,
+        )
+        await msg.reply_text(
+            f"🛸 Swarm started: `{run['id']}`\n"
+            f"Goal: {goal}\n"
+            f"Track live in the Desktop UI or run `/swarm_status {run['id']}`."
+        )
+
+    async def _cmd_swarm_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        if context.args:
+            run = await self.swarm.get_run(context.args[0])
+            if not run:
+                await msg.reply_text("Swarm run not found.")
+                return
+            lines = [f"🛸 {run['id']} — {run['status']}\nGoal: {run['goal']}"]
+            for t in run.get("tasks", []):
+                lines.append(f"• @{t['worker_bot_id']} ({t['role']}): {t['status']}")
+            await msg.reply_text("\n".join(lines))
+            return
+        runs = await self.swarm.list_runs(limit=5)
+        lines = [f"• {r['id']} [{r['status']}] {r['goal'][:60]}" for r in runs]
+        await msg.reply_text("\n".join(lines) or "No swarm runs yet.")
+
+    async def _cmd_swarm_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg or not context.args:
+            if msg:
+                await msg.reply_text("Usage: /swarm_stop <run_id>")
+            return
+        try:
+            run = await self.swarm.stop_swarm(context.args[0])
+            await msg.reply_text(f"Stopped swarm {run['id']}.")
+        except Exception as exc:
+            await msg.reply_text(f"Error: {exc}")
+
+    async def _cmd_delegate(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg or len(context.args) < 2:
+            if msg:
+                await msg.reply_text("Usage: /delegate <bot_id> <task>")
+            return
+        bot_id = context.args[0].lstrip("@").lower()
+        task = " ".join(context.args[1:])
+        try:
+            res = await self.runner.run_turn(
+                bot_id=bot_id,
+                user_message=task,
+                channel="telegram",
+                external_ref=str(update.effective_chat.id if update.effective_chat else "tg"),
+            )
+            for chunk in _chunk_text(f"🤖 @{bot_id} ({res['model_used']}):\n{res['text']}"):
+                await msg.reply_text(chunk)
+        except Exception as exc:
+            await msg.reply_text(f"Error: {exc}")
+
+    async def _cmd_memory(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        query = " ".join(context.args).strip()
+        chat_id = str(update.effective_chat.id if update.effective_chat else 0)
+        bot_id = self._active_bot_by_chat.get(chat_id, self.cfg_mgr.config.default_bot_id)
+        items = (
+            await self.memory.recall(bot_id, query, limit=8)
+            if query
+            else await self.memory.list_memories(bot_id, limit=8)
+        )
+        txt = "\n".join(f"• {m['content'][:160]}" for m in items) or "No memories found."
+        await msg.reply_text(txt)
+
+    async def _cmd_skills(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        all_sk = self.skills.list_all_skills()
+        txt = "\n".join(f"• [{s['source']}] {s['name']} ({s['slug']})" for s in all_sk)
+        if update.effective_message:
+            await update.effective_message.reply_text(txt or "No skills.")
+
+    async def _cmd_cron(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        jobs = await self.scheduler.list_jobs()
+        txt = "\n".join(
+            f"• {j['name']} (@{j['bot_id']}) `{j['cron_expr']}` {'ON' if j['enabled'] else 'PAUSED'}"
+            for j in jobs
+        )
+        if update.effective_message:
+            await update.effective_message.reply_text(txt or "No cron jobs scheduled.")
+
+    async def _on_callback(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        q = update.callback_query
+        if not q or not q.data:
+            return
+        await q.answer()
+        if q.data.startswith(("approve:", "deny:")):
+            action, aid = q.data.split(":", 1)
+            approved = action == "approve"
+            try:
+                await self.approvals.resolve(aid, approved=approved, resolved_by="telegram")
+                await q.edit_message_text(
+                    f"{'✅ Approved' if approved else '❌ Denied'} ({aid}) via Telegram."
+                )
+            except Exception as exc:
+                await q.edit_message_text(f"Approval error: {exc}")
+
+    async def _on_message(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        chat = update.effective_chat
+        if not msg or not chat:
+            return
+
+        raw_text = msg.text or msg.caption or ""
+        media_parts: list[dict[str, Any]] = []
+
+        if msg.photo:
+            f = await msg.photo[-1].get_file()
+            data = bytes(await f.download_as_bytearray())
+            media_parts.append({"data": data, "mime_type": "image/jpeg"})
+            if not raw_text:
+                raw_text = "Analyze this image."
+        elif msg.voice:
+            f = await msg.voice.get_file()
+            data = bytes(await f.download_as_bytearray())
+            media_parts.append({"data": data, "mime_type": "audio/ogg"})
+            if not raw_text:
+                raw_text = "Listen to this voice message and respond."
+        elif msg.document:
+            f = await msg.document.get_file()
+            data = bytes(await f.download_as_bytearray())
+            mime = msg.document.mime_type or "application/octet-stream"
+            if mime.startswith("text/") or (msg.document.file_name or "").endswith((".md", ".txt", ".json", ".py")):
+                snippet = data.decode("utf-8", errors="replace")[:12000]
+                raw_text = f"{raw_text}\n\n[Attached file: {msg.document.file_name}]\n{snippet}".strip()
+            else:
+                media_parts.append({"data": data, "mime_type": mime})
+                if not raw_text:
+                    raw_text = f"Analyze attached file: {msg.document.file_name}"
+
+        if not raw_text.strip():
+            return
+
+        bot_id, cleaned_text = self._resolve_target_bot(
+            chat.id, getattr(msg, "message_thread_id", None), raw_text
+        )
+        await chat.send_action("typing")
+        try:
+            res = await self.runner.run_turn(
+                bot_id=bot_id,
+                user_message=cleaned_text or raw_text,
+                channel="telegram",
+                external_ref=f"{chat.id}:{getattr(msg, 'message_thread_id', '')}",
+                media_parts=media_parts or None,
+            )
+            header = f"[{bot_id} · {res['model_used']}]\n"
+            for idx, chunk in enumerate(_chunk_text(header + res["text"])):
+                await msg.reply_text(chunk if idx == 0 else chunk)
+        except Exception as exc:
+            await msg.reply_text(f"Error from @{bot_id}: {exc}")

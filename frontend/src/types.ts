@@ -1,0 +1,185 @@
+export interface Bot {
+  id: string;
+  name: string;
+  role: string;
+  avatar: string;
+  description: string;
+  model_policy: 'local' | 'gemini' | 'auto' | 'fallback';
+  gemini_tier: 'flash' | 'pro';
+  enabled_tools: string[];
+  enabled_skills: string[];
+  heartbeat_minutes: number;
+  sandbox_dir: string;
+  telegram_token_env_key: string;
+  telegram_topic_id: number | null;
+  active: boolean;
+  files: Record<string, string>;
+  path: string;
+}
+
+export interface PrereqCheck {
+  id: string;
+  name: string;
+  ok: boolean;
+  required: boolean;
+  detail: string;
+  install_hint: string;
+}
+
+export interface CatalogModel {
+  id: string;
+  name: string;
+  filename: string;
+  size_gb: number;
+  ram_required_gb: number;
+  recommended_for_8gb: boolean;
+  kind: 'chat' | 'embedding';
+  description: string;
+  url: string;
+  installed: boolean;
+  installed_path: string;
+}
+
+export interface DownloadState {
+  id: string;
+  filename: string;
+  status: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  error: string;
+}
+
+export interface PrereqReport {
+  system: {
+    os: string;
+    chip: string;
+    ram_total_gb: number;
+    ram_available_gb: number;
+    recommendation: string;
+  };
+  checks: PrereqCheck[];
+  ready_for_chat: boolean;
+  models: LocalModel[];
+  catalog: CatalogModel[];
+  downloads: Record<string, DownloadState>;
+}
+
+export interface LocalModel {
+  name: string;
+  path: string;
+  size_mb: number;
+  size_gb: number;
+  is_embedding: boolean;
+  source_dir: string;
+}
+
+export interface LlamaStatus {
+  binary_found: boolean;
+  binary_path: string;
+  running: boolean;
+  managed_by_autobots: boolean;
+  healthy: boolean;
+  pid: number | null;
+  model_path: string;
+  host: string;
+  port: number;
+  ctx_size: number;
+  gpu_layers: number;
+  process_ram_mb: number;
+  system_ram_total_gb: number;
+  system_ram_used_pct: number;
+  system_ram_available_gb: number;
+}
+
+export interface ToolItem {
+  name: string;
+  source: 'curated' | 'custom';
+  category: string;
+  risk_level: 'safe' | 'requires_approval';
+  description: string;
+  parameters: Record<string, unknown>;
+  path?: string;
+  code?: string;
+}
+
+export interface SkillItem {
+  slug: string;
+  source: 'curated' | 'custom';
+  name: string;
+  description: string;
+  category: string;
+  origin_inspiration: string;
+  recommended_tools: string[];
+  content: string;
+  body: string;
+  path: string;
+}
+
+export interface SwarmRun {
+  id: string;
+  goal: string;
+  coordinator_bot_id: string;
+  status: string;
+  max_steps: number;
+  max_workers: number;
+  final_summary: string;
+  source_channel: string;
+  created_at: string;
+  completed_at: string;
+  tasks?: SwarmTask[];
+  messages?: SwarmMessage[];
+}
+
+export interface SwarmTask {
+  id: string;
+  run_id: string;
+  worker_bot_id: string;
+  role: string;
+  instruction: string;
+  status: string;
+  result: string;
+  model_used: string;
+}
+
+export interface SwarmMessage {
+  id: string;
+  run_id: string;
+  sender: string;
+  kind: string;
+  content: string;
+  created_at: string;
+}
+
+export interface ApprovalItem {
+  id: string;
+  bot_id: string;
+  session_id: string;
+  tool_name: string;
+  arguments_json: string;
+  reason: string;
+  status: string;
+  resolved_by: string;
+  created_at: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  bot_id: string;
+  content: string;
+  tags: string;
+  importance: number;
+  created_at: string;
+}
+
+export interface CronJob {
+  id: string;
+  bot_id: string;
+  name: string;
+  cron_expr: string;
+  prompt: string;
+  enabled: number;
+  last_run_at: string;
+  next_run_at: string;
+  last_result: string;
+}

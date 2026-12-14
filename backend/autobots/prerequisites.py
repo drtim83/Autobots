@@ -1,0 +1,389 @@
+"""Pre-installation prerequisite checks, curated GGUF downloader, and connection testers."""
+
+from __future__ import annotations
+
+import asyncio
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import certifi
+import httpx
+import psutil
+
+from .config import ConfigManager
+from .llama_manager import LlamaManager
+from .ws_hub import WSHub
+
+
+CURATED_GGUF_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "qwen2.5-3b-instruct-q4_k_m",
+        "name": "Qwen 2.5 3B Instruct (Q4_K_M)",
+        "filename": "qwen2.5-3b-instruct-q4_k_m.gguf",
+        "size_gb": 2.0,
+        "ram_required_gb": 4.0,
+        "recommended_for_8gb": True,
+        "kind": "chat",
+        "description": "Fast, capable 3B tool-calling & reasoning model ideal for 8 GB Apple Silicon Macs.",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+    },
+    {
+        "id": "qwen2.5-1.5b-instruct-q4_k_m",
+        "name": "Qwen 2.5 1.5B Instruct (Q4_K_M)",
+        "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "size_gb": 1.1,
+        "ram_required_gb": 2.5,
+        "recommended_for_8gb": True,
+        "kind": "chat",
+        "description": "Ultra-lightweight model for instant $0 heartbeats and low-RAM background checks.",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+    },
+    {
+        "id": "llama-3.2-3b-instruct-q4_k_m",
+        "name": "Llama 3.2 3B Instruct (Q4_K_M)",
+        "filename": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+        "size_gb": 2.0,
+        "ram_required_gb": 4.0,
+        "recommended_for_8gb": True,
+        "kind": "chat",
+        "description": "Balanced Meta Llama 3B model for general chat and summarization.",
+        "url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+    },
+    {
+        "id": "nomic-embed-text-v1.5-q4_k_m",
+        "name": "Nomic Embed Text v1.5 (Q4_K_M)",
+        "filename": "nomic-embed-text-v1.5.Q4_K_M.gguf",
+        "size_gb": 0.08,
+        "ram_required_gb": 0.5,
+        "recommended_for_8gb": True,
+        "kind": "embedding",
+        "description": "Tiny local embedding model (~84 MB) for semantic memory recall alongside FTS5.",
+        "url": "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf",
+    },
+]
+
+
+class PrerequisiteManager:
+    """Checks environment prerequisites, downloads GGUFs, and tests cloud keys."""
+
+    def __init__(self, cfg_mgr: ConfigManager, llama_mgr: LlamaManager, ws_hub: WSHub) -> None:
+        self.cfg_mgr = cfg_mgr
+        self.llama_mgr = llama_mgr
+        self.ws_hub = ws_hub
+        self._download_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._download_status: dict[str, dict[str, Any]] = {}
+
+    def _find_brew(self) -> str:
+        for c in (shutil.which("brew"), "/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
+            if c and Path(c).is_file():
+                return c
+        return ""
+
+    def _find_uv(self) -> str:
+        for c in (
+            shutil.which("uv"),
+            "/opt/homebrew/bin/uv",
+            str(Path.home() / ".local" / "bin" / "uv"),
+        ):
+            if c and Path(c).is_file():
+                return c
+        return ""
+
+    def _get_chip_name(self) -> str:
+        if sys.platform == "darwin":
+            try:
+                out = subprocess.check_output(
+                    ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2
+                ).strip()
+                if out:
+                    return out
+            except Exception:
+                pass
+        return platform.processor() or platform.machine()
+
+    async def check_all(self) -> dict[str, Any]:
+        vm = psutil.virtual_memory()
+        ram_gb = round(vm.total / (1024**3), 1)
+        brew_path = self._find_brew()
+        uv_path = self._find_uv()
+        llama_bin = self.llama_mgr.find_binary()
+        llama_healthy = await self.llama_mgr.is_healthy()
+        models = self.llama_mgr.list_local_models()
+        chat_models = [m for m in models if not m["is_embedding"]]
+
+        gemini_key = self.cfg_mgr.get_secret("GEMINI_API_KEY")
+        tg_token = self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN")
+        allow_ids = self.cfg_mgr.config.telegram_allowed_user_ids
+
+        checks = [
+            {
+                "id": "homebrew",
+                "name": "Homebrew Package Manager",
+                "ok": bool(brew_path),
+                "required": False,
+                "detail": brew_path or "Not found (optional, used to install llama.cpp cleanly)",
+                "install_hint": '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"',
+            },
+            {
+                "id": "python_uv",
+                "name": "Python 3.11+ & uv",
+                "ok": bool(uv_path) and sys.version_info >= (3, 11),
+                "required": True,
+                "detail": f"Python {platform.python_version()} | uv: {uv_path or 'not in PATH'}",
+                "install_hint": "brew install uv",
+            },
+            {
+                "id": "llama_cpp",
+                "name": "llama.cpp (llama-server)",
+                "ok": bool(llama_bin),
+                "required": False,
+                "detail": (
+                    f"{llama_bin} ({'running' if llama_healthy else 'stopped'})"
+                    if llama_bin
+                    else "Not found. Click Install via Homebrew or set binary path."
+                ),
+                "install_hint": "brew install llama.cpp",
+            },
+            {
+                "id": "local_models",
+                "name": "Local GGUF Models",
+                "ok": len(chat_models) > 0,
+                "required": False,
+                "detail": (
+                    f"{len(chat_models)} chat model(s), {len(models) - len(chat_models)} embedding model(s) detected"
+                    if models
+                    else "No local .gguf chat models found yet. Download one from the curated catalog."
+                ),
+                "install_hint": "Download Qwen 2.5 3B Q4_K_M (~2.0 GB) below",
+            },
+            {
+                "id": "gemini_api",
+                "name": "Google Gemini API Key",
+                "ok": bool(gemini_key),
+                "required": False,
+                "detail": (
+                    f"Configured ({self.cfg_mgr.mask_value(gemini_key)})"
+                    if gemini_key
+                    else "Not configured yet (get a free/paid key at aistudio.google.com)"
+                ),
+                "install_hint": "Paste GEMINI_API_KEY in Setup or Settings",
+            },
+            {
+                "id": "telegram",
+                "name": "Telegram Bot & Owner Allowlist",
+                "ok": bool(tg_token) and len(allow_ids) > 0,
+                "required": False,
+                "detail": (
+                    f"Token configured ({self.cfg_mgr.mask_value(tg_token)}), {len(allow_ids)} allowed user ID(s)"
+                    if tg_token
+                    else "Create a bot via @BotFather and enter your Telegram User ID"
+                ),
+                "install_hint": "Configure token & user ID in Setup or Settings",
+            },
+        ]
+
+        ready_llm = len(chat_models) > 0 or bool(gemini_key)
+        return {
+            "system": {
+                "os": platform.platform(),
+                "chip": self._get_chip_name(),
+                "ram_total_gb": ram_gb,
+                "ram_available_gb": round(vm.available / (1024**3), 2),
+                "recommendation": (
+                    "8 GB Apple Silicon detected: keep local GGUFs <= 3B-4B Q4_K_M (~2-3 GB) and offload heavy tasks to Gemini."
+                    if ram_gb <= 10
+                    else "16 GB+ memory detected: can comfortably run 7B-8B Q4_K_M models alongside Gemini."
+                ),
+            },
+            "checks": checks,
+            "ready_for_chat": ready_llm,
+            "models": models,
+            "catalog": self.get_catalog(),
+            "downloads": self._download_status,
+        }
+
+    def get_catalog(self) -> list[dict[str, Any]]:
+        existing = {m["name"].lower(): m["path"] for m in self.llama_mgr.list_local_models()}
+        out = []
+        for entry in CURATED_GGUF_CATALOG:
+            item = dict(entry)
+            fn_lower = entry["filename"].lower()
+            item["installed"] = fn_lower in existing
+            item["installed_path"] = existing.get(fn_lower, "")
+            out.append(item)
+        return out
+
+    async def install_llama_cpp(self) -> dict[str, Any]:
+        brew = self._find_brew()
+        if not brew:
+            return {"ok": False, "error": "Homebrew not found on this Mac."}
+        proc = await asyncio.create_subprocess_exec(
+            brew,
+            "install",
+            "llama.cpp",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        lines: list[str] = []
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode(errors="ignore").rstrip()
+            lines.append(line)
+            await self.ws_hub.broadcast("prereq_log", {"step": "llama_cpp", "line": line})
+        rc = await proc.wait()
+        return {
+            "ok": rc == 0,
+            "returncode": rc,
+            "binary_path": self.llama_mgr.find_binary(),
+            "output": "\n".join(lines[-40:]),
+        }
+
+    def start_model_download(self, catalog_id: str) -> dict[str, Any]:
+        entry = next((e for e in CURATED_GGUF_CATALOG if e["id"] == catalog_id), None)
+        if not entry:
+            raise KeyError(f"Unknown catalog model id: {catalog_id}")
+        if catalog_id in self._download_tasks and not self._download_tasks[catalog_id].done():
+            return {"status": "already_running", "id": catalog_id}
+
+        self._download_status[catalog_id] = {
+            "id": catalog_id,
+            "filename": entry["filename"],
+            "status": "starting",
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "percent": 0.0,
+            "error": "",
+        }
+        task = asyncio.create_task(self._download_worker(entry))
+        self._download_tasks[catalog_id] = task
+        return {"status": "started", "id": catalog_id}
+
+    def cancel_model_download(self, catalog_id: str) -> dict[str, Any]:
+        task = self._download_tasks.get(catalog_id)
+        if task and not task.done():
+            task.cancel()
+            return {"status": "cancelling", "id": catalog_id}
+        return {"status": "not_running", "id": catalog_id}
+
+    async def _download_worker(self, entry: dict[str, Any]) -> None:
+        cid = entry["id"]
+        dest = self.cfg_mgr.models_dir / entry["filename"]
+        part = self.cfg_mgr.models_dir / f"{entry['filename']}.part"
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=True, timeout=None, verify=certifi.where()
+            ) as client:
+                async with client.stream("GET", entry["url"]) as resp:
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("content-length") or 0)
+                    downloaded = 0
+                    last_pct = -1.0
+                    with open(part, "wb") as f:
+                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            pct = round((downloaded / total) * 100, 1) if total > 0 else 0.0
+                            if pct - last_pct >= 1.0 or downloaded == total:
+                                last_pct = pct
+                                st = {
+                                    "id": cid,
+                                    "filename": entry["filename"],
+                                    "status": "downloading",
+                                    "downloaded_bytes": downloaded,
+                                    "total_bytes": total,
+                                    "percent": pct,
+                                    "error": "",
+                                }
+                                self._download_status[cid] = st
+                                await self.ws_hub.broadcast("download_progress", st)
+            part.rename(dest)
+            if not self.cfg_mgr.config.default_local_model and entry["kind"] == "chat":
+                self.cfg_mgr.save_config({"default_local_model": str(dest)})
+            done_st = {
+                "id": cid,
+                "filename": entry["filename"],
+                "status": "completed",
+                "downloaded_bytes": dest.stat().st_size,
+                "total_bytes": dest.stat().st_size,
+                "percent": 100.0,
+                "path": str(dest),
+                "error": "",
+            }
+            self._download_status[cid] = done_st
+            await self.ws_hub.broadcast("download_progress", done_st)
+        except asyncio.CancelledError:
+            if part.exists():
+                part.unlink(missing_ok=True)
+            st = {
+                "id": cid,
+                "filename": entry["filename"],
+                "status": "cancelled",
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+                "percent": 0.0,
+                "error": "Download cancelled",
+            }
+            self._download_status[cid] = st
+            await self.ws_hub.broadcast("download_progress", st)
+        except Exception as exc:
+            if part.exists():
+                part.unlink(missing_ok=True)
+            st = {
+                "id": cid,
+                "filename": entry["filename"],
+                "status": "error",
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+                "percent": 0.0,
+                "error": str(exc),
+            }
+            self._download_status[cid] = st
+            await self.ws_hub.broadcast("download_progress", st)
+
+    async def test_gemini(self, api_key: str | None = None) -> dict[str, Any]:
+        key = (api_key or self.cfg_mgr.get_secret("GEMINI_API_KEY")).strip()
+        if not key:
+            return {"ok": False, "error": "No GEMINI_API_KEY provided."}
+        try:
+            from google import genai
+
+            def _call() -> str:
+                client = genai.Client(api_key=key)
+                resp = client.models.generate_content(
+                    model=self.cfg_mgr.config.default_gemini_flash,
+                    contents="Reply with OK.",
+                )
+                return (resp.text or "").strip()
+
+            text = await asyncio.to_thread(_call)
+            return {"ok": True, "model": self.cfg_mgr.config.default_gemini_flash, "reply": text}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    async def test_telegram(self, token: str | None = None) -> dict[str, Any]:
+        tok = (token or self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN")).strip()
+        if not tok:
+            return {"ok": False, "error": "No TELEGRAM_BOT_TOKEN provided."}
+        url = f"https://api.telegram.org/bot{tok}/getMe"
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=certifi.where()) as client:
+                resp = await client.get(url)
+                data = resp.json()
+                if not data.get("ok"):
+                    return {"ok": False, "error": data.get("description", "Telegram API error")}
+                bot_info = data["result"]
+                return {
+                    "ok": True,
+                    "username": bot_info.get("username", ""),
+                    "first_name": bot_info.get("first_name", ""),
+                    "id": bot_info.get("id"),
+                }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}

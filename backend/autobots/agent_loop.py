@@ -1,0 +1,235 @@
+"""Agent execution loop combining OpenClaw workspace context, Hermes memory, and tools."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from .bot_registry import BotRegistry
+from .config import ConfigManager
+from .db import Database
+from .library.curated_skills import CuratedSkillManager
+from .library.curated_tools import ToolExecutionContext, ToolRegistry
+from .llm_router import LLMRouter
+from .memory import MemoryManager
+from .ws_hub import WSHub
+
+
+class AgentRunner:
+    """Executes single-bot turns with multi-step tool calling, memory recall, and WS streaming."""
+
+    def __init__(
+        self,
+        cfg_mgr: ConfigManager,
+        db: Database,
+        bots: BotRegistry,
+        skills: CuratedSkillManager,
+        tools: ToolRegistry,
+        memory: MemoryManager,
+        router: LLMRouter,
+        ws_hub: WSHub,
+    ) -> None:
+        self.cfg_mgr = cfg_mgr
+        self.db = db
+        self.bots = bots
+        self.skills = skills
+        self.tools = tools
+        self.memory = memory
+        self.router = router
+        self.ws_hub = ws_hub
+
+    def _build_system_prompt(
+        self,
+        bot: dict[str, Any],
+        recalled_memories: list[dict[str, Any]],
+        extra_context: str = "",
+    ) -> str:
+        files = bot.get("files") or {}
+        parts = [
+            f"You are {bot['name']} (@{bot['id']}) — {bot['role']}.",
+            files.get("SOUL.md", ""),
+            files.get("IDENTITY.md", ""),
+            files.get("USER.md", ""),
+            files.get("TOOLS.md", ""),
+        ]
+        enabled_skills = bot.get("enabled_skills") or []
+        if enabled_skills:
+            skill_blocks = ["## Active Skills"]
+            for slug in enabled_skills:
+                sk = self.skills.get_skill(slug)
+                if sk:
+                    skill_blocks.append(f"### {sk['name']} ({slug})\n{sk['body'][:2000]}")
+            if len(skill_blocks) > 1:
+                parts.append("\n".join(skill_blocks))
+
+        if recalled_memories:
+            mem_lines = ["## Recalled Persistent Memory"]
+            for m in recalled_memories:
+                mem_lines.append(f"- [{m.get('tags', '')}] {m['content']}")
+            parts.append("\n".join(mem_lines))
+
+        if extra_context:
+            parts.append(extra_context)
+
+        return "\n\n".join(p.strip() for p in parts if p and p.strip())
+
+    async def run_turn(
+        self,
+        bot_id: str,
+        user_message: str,
+        channel: str = "web",
+        external_ref: str = "",
+        session_id: str | None = None,
+        policy_override: str | None = None,
+        gemini_tier_override: str | None = None,
+        media_parts: list[dict[str, Any]] | None = None,
+        is_heartbeat: bool = False,
+        swarm_run_id: str = "",
+        max_iterations: int = 8,
+    ) -> dict[str, Any]:
+        bot = self.bots.get_bot(bot_id)
+        if not bot:
+            raise KeyError(f"Bot '{bot_id}' not found.")
+
+        sess = await self.db.get_or_create_session(
+            bot_id=bot_id,
+            channel=channel,
+            external_ref=external_ref,
+            session_id=session_id,
+        )
+        sid = sess["id"]
+
+        await self.db.add_message(sid, bot_id, "user", user_message)
+        await self.ws_hub.broadcast(
+            "chat_message",
+            {"session_id": sid, "bot_id": bot_id, "role": "user", "content": user_message},
+        )
+
+        recalled = await self.memory.recall(bot_id, user_message, limit=5)
+        history = await self.db.list_messages(sid, limit=30)
+        compressed = await self.memory.compress_history(bot_id, history, max_keep=16)
+
+        system_prompt = self._build_system_prompt(bot, recalled)
+        llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for m in compressed:
+            llm_messages.append({"role": m["role"], "content": m["content"]})
+
+        enabled_tools = bot.get("enabled_tools") or []
+        tool_schemas = self.tools.get_llm_schemas(enabled_tools)
+        policy = policy_override or bot.get("model_policy") or "auto"
+        gemini_tier = gemini_tier_override or bot.get("gemini_tier") or "flash"
+
+        async def _delegate(target_id: str, task: str) -> str:
+            if target_id == bot_id:
+                return "Cannot delegate a task to yourself."
+            res = await self.run_turn(
+                bot_id=target_id,
+                user_message=task,
+                channel="delegate",
+                external_ref=f"{sid}:{target_id}",
+                swarm_run_id=swarm_run_id,
+                max_iterations=5,
+            )
+            return f"[{target_id} ({res['model_used']})]:\n{res['text']}"
+
+        ctx = ToolExecutionContext(
+            bot_id=bot_id,
+            session_id=sid,
+            sandbox_dir=Path(bot["sandbox_dir"]),
+            swarm_run_id=swarm_run_id,
+            delegate_fn=_delegate,
+        )
+
+        tool_trace: list[dict[str, Any]] = []
+        final_text = ""
+        model_used = ""
+        provider_used = ""
+
+        for _step in range(max_iterations):
+            resp = await self.router.chat(
+                messages=llm_messages,
+                tools=tool_schemas if not is_heartbeat else [],
+                policy=policy,
+                gemini_tier=gemini_tier,
+                has_media=bool(media_parts),
+                media_parts=media_parts if _step == 0 else None,
+                is_heartbeat=is_heartbeat,
+            )
+            model_used = resp.model_used
+            provider_used = resp.provider
+
+            if not resp.tool_calls:
+                final_text = resp.text or "(No response generated)"
+                break
+
+            llm_messages.append(
+                {
+                    "role": "assistant",
+                    "content": resp.text,
+                    "tool_calls": [
+                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                        for tc in resp.tool_calls
+                    ],
+                }
+            )
+
+            for tc in resp.tool_calls:
+                await self.ws_hub.broadcast(
+                    "tool_call",
+                    {
+                        "session_id": sid,
+                        "bot_id": bot_id,
+                        "tool": tc.name,
+                        "arguments": tc.arguments,
+                    },
+                )
+                status, out = await self.tools.execute(tc.name, tc.arguments, ctx)
+                trace_entry = {
+                    "tool": tc.name,
+                    "arguments": tc.arguments,
+                    "status": status,
+                    "output": out[:1200],
+                }
+                tool_trace.append(trace_entry)
+                await self.ws_hub.broadcast(
+                    "tool_result",
+                    {"session_id": sid, "bot_id": bot_id, **trace_entry},
+                )
+                llm_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": out,
+                    }
+                )
+        else:
+            final_text = (
+                "Reached maximum tool iterations. Summary of last actions:\n"
+                + json.dumps(tool_trace[-3:], indent=2)
+            )
+
+        saved = await self.db.add_message(
+            sid,
+            bot_id,
+            "assistant",
+            final_text,
+            model_used=f"{provider_used}:{model_used}",
+            tool_calls=tool_trace,
+        )
+        await self.ws_hub.broadcast(
+            "chat_message",
+            {
+                **saved,
+                "provider": provider_used,
+            },
+        )
+        return {
+            "session_id": sid,
+            "bot_id": bot_id,
+            "text": final_text,
+            "model_used": model_used,
+            "provider": provider_used,
+            "tool_calls": tool_trace,
+        }
