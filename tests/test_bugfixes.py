@@ -182,3 +182,14 @@ def test_llama_manager_filters_hf_symlink_mmproj_and_clip_gguf(tmp_home: Path) -
     assert "vision-sidecar.gguf" not in names
     assert "d312c4d02fd46eea" not in names
     assert "be3ccca13a9d1bc8" not in names
+
+
+def test_sanitize_ssl_env_replaces_missing_cert_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    from autobots.config import sanitize_ssl_env
+
+    monkeypatch.setenv("SSL_CERT_FILE", "/nonexistent/tmp/ca.pem")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/nonexistent/tmp/req.pem")
+    sanitize_ssl_env()
+    assert Path(os.environ["SSL_CERT_FILE"]).is_file()
+    assert "REQUESTS_CA_BUNDLE" not in os.environ

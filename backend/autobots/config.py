@@ -6,7 +6,29 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+
+import certifi
 from pydantic import BaseModel, Field
+
+
+CA_ENV_KEYS = (
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+    "AWS_CA_BUNDLE",
+    "PIP_CERT",
+)
+
+
+def sanitize_ssl_env() -> None:
+    """Remove missing/stale CA bundle env paths and ensure SSL_CERT_FILE points to certifi."""
+    for key in CA_ENV_KEYS:
+        val = os.environ.get(key)
+        if val and not Path(val).expanduser().is_file():
+            os.environ.pop(key, None)
+    if not os.environ.get("SSL_CERT_FILE"):
+        os.environ["SSL_CERT_FILE"] = certifi.where()
 
 
 def get_autobots_home() -> Path:
@@ -63,6 +85,7 @@ class ConfigManager:
     SECRET_KEYS = ("GEMINI_API_KEY", "TELEGRAM_BOT_TOKEN")
 
     def __init__(self, home: Path | None = None) -> None:
+        sanitize_ssl_env()
         self.home = home or get_autobots_home()
         self.config_path = self.home / "config.json"
         self.env_path = self.home / ".env"

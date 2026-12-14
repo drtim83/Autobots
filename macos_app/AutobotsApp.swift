@@ -15,6 +15,20 @@ final class BackendManager: ObservableObject {
 
     private func augmentedEnvironment(rootPath: String) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
+        let caKeys = [
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            "AWS_CA_BUNDLE",
+            "PIP_CERT",
+        ]
+        for key in caKeys {
+            if let path = env[key],
+               path.hasPrefix("/tmp/") || path.hasPrefix("/var/folders/") || !FileManager.default.fileExists(atPath: path) {
+                env.removeValue(forKey: key)
+            }
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let extraPaths = [
             "/opt/homebrew/bin",
