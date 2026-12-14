@@ -1,37 +1,96 @@
 import { useEffect, useState } from 'react';
-import { Play, Square, Cpu, HardDrive, RefreshCw } from 'lucide-react';
+import {
+  Play,
+  Square,
+  Cpu,
+  HardDrive,
+  RefreshCw,
+  Trash2,
+  Download,
+  Search,
+  XCircle,
+  CheckCircle2,
+} from 'lucide-react';
 import { api } from '../api';
-import type { LlamaStatus, LocalModel } from '../types';
+import type { DownloadState, LlamaStatus, LocalModel } from '../types';
 
-export function ModelsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void }) {
+interface HfFile {
+  filename: string;
+  size_gb: number;
+  ram_hint: string;
+  url: string;
+  installed: boolean;
+}
+
+const HF_SUGGESTIONS = [
+  'Qwen/Qwen2.5-3B-Instruct-GGUF',
+  'Qwen/Qwen2.5-1.5B-Instruct-GGUF',
+  'bartowski/Llama-3.2-3B-Instruct-GGUF',
+];
+
+export function ModelsPage({
+  downloads,
+  onRefreshGlobal,
+}: {
+  downloads: Record<string, DownloadState>;
+  onRefreshGlobal: () => void;
+}) {
   const [status, setStatus] = useState<LlamaStatus | null>(null);
   const [models, setModels] = useState<LocalModel[]>([]);
+  const [serverDownloads, setServerDownloads] = useState<Record<string, DownloadState>>({});
   const [selectedModel, setSelectedModel] = useState('');
   const [ctxSize, setCtxSize] = useState(4096);
   const [gpuLayers, setGpuLayers] = useState(99);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  // Hugging Face state
+  const [hfQuery, setHfQuery] = useState('');
+  const [hfLoading, setHfLoading] = useState(false);
+  const [hfRepoId, setHfRepoId] = useState('');
+  const [hfFiles, setHfFiles] = useState<HfFile[]>([]);
 
   const load = async () => {
     const [st, mods] = await Promise.all([api.llamaStatus(), api.llamaModels()]);
     setStatus(st);
     setModels(mods.models);
+    if (mods.downloads) setServerDownloads(mods.downloads);
     setCtxSize(st.ctx_size || 4096);
     setGpuLayers(st.gpu_layers ?? 99);
-    if (!selectedModel) {
+    setSelectedModel((prev) => {
+      if (prev && mods.models.some((m) => m.path === prev)) return prev;
+      if (st.model_path && mods.models.some((m) => m.path === st.model_path)) return st.model_path;
       const chat = mods.models.find((m) => !m.is_embedding);
-      if (st.model_path) setSelectedModel(st.model_path);
-      else if (chat) setSelectedModel(chat.path);
-    }
+      return chat ? chat.path : mods.models[0]?.path || '';
+    });
   };
 
   useEffect(() => {
     load();
   }, []);
 
+  const mergedDownloads = { ...serverDownloads, ...downloads };
+  const completedKeys = Object.values(mergedDownloads)
+    .filter((d) => d.status === 'completed')
+    .map((d) => d.id)
+    .sort()
+    .join(',');
+
+  useEffect(() => {
+    if (completedKeys) {
+      load();
+      onRefreshGlobal();
+      if (hfRepoId) {
+        api.inspectHfModels(hfRepoId).then((r) => setHfFiles(r.files)).catch(() => {});
+      }
+    }
+  }, [completedKeys]);
+
   const handleStart = async () => {
     setBusy(true);
     setError('');
+    setNotice('');
     try {
       const st = await api.llamaStart({
         model_path: selectedModel || undefined,
@@ -61,13 +120,62 @@ export function ModelsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void })
     }
   };
 
+  const handleDeleteModel = async (m: LocalModel) => {
+    if (!window.confirm(`Delete local LLM "${m.name}" (${m.size_gb} GB) from disk?`)) return;
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.deleteLlamaModel(m.path);
+      setNotice(`Deleted ${res.deleted} (freed ${res.freed_mb} MB).`);
+      await load();
+      onRefreshGlobal();
+    } catch (err) {
+      setError(`Delete failed: ${err}`);
+    }
+  };
+
+  const handleInspectHf = async (queryOverride?: string) => {
+    const q = (queryOverride ?? hfQuery).trim();
+    if (!q) return;
+    if (queryOverride) setHfQuery(queryOverride);
+    setHfLoading(true);
+    setError('');
+    try {
+      const res = await api.inspectHfModels(q);
+      setHfRepoId(res.repo_id);
+      setHfFiles(res.files);
+      if (res.files.length === 0) {
+        setNotice(`No runnable .gguf files found in ${res.repo_id}.`);
+      }
+    } catch (err) {
+      setHfFiles([]);
+      setError(`Hugging Face inspect failed: ${err}`);
+    } finally {
+      setHfLoading(false);
+    }
+  };
+
+  const handleDownloadHf = async (f: HfFile) => {
+    setError('');
+    try {
+      await api.downloadHfModel(f.url, f.filename);
+      await load();
+    } catch (err) {
+      setError(`Download failed: ${err}`);
+    }
+  };
+
+  const activeDownloads = Object.values(mergedDownloads).filter(
+    (d) => d.status === 'downloading' || d.status === 'starting',
+  );
+
   return (
     <div className="space-y-6 max-w-5xl">
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold text-white">Local LLM Manager (llama.cpp)</h1>
           <p className="text-sm text-slate-400 mt-1">
-            Start or stop <code className="text-slate-300">llama-server</code> with Metal GPU acceleration and monitor Apple Silicon RAM.
+            Start, stop, delete, or download GGUF models from Hugging Face with Metal GPU acceleration.
           </p>
         </div>
         <button
@@ -77,6 +185,17 @@ export function ModelsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void })
           <RefreshCw className="w-3.5 h-3.5" /> Refresh
         </button>
       </div>
+
+      {notice && (
+        <div className="rounded-lg bg-emerald-950/50 border border-emerald-500/30 px-4 py-2 text-xs text-emerald-200">
+          {notice}
+        </div>
+      )}
+      {error && (
+        <div className="rounded-lg bg-rose-950/50 border border-rose-500/30 px-4 py-2 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
 
       {status && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -110,6 +229,7 @@ export function ModelsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void })
         </div>
       )}
 
+      {/* Server Launch Controls */}
       <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-5 space-y-4">
         <h2 className="text-base font-semibold text-white">Server Launch Controls</h2>
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -147,8 +267,6 @@ export function ModelsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void })
           </div>
         </div>
 
-        {error && <p className="text-xs text-rose-400">{error}</p>}
-
         <div className="flex gap-3">
           <button
             onClick={handleStart}
@@ -167,20 +285,156 @@ export function ModelsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void })
         </div>
       </div>
 
-      {/* Detected GGUFs */}
-      <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-5 space-y-3">
-        <h2 className="text-base font-semibold text-white">Detected Local GGUF Models ({models.length})</h2>
-        <div className="space-y-2">
-          {models.map((m) => (
-            <div key={m.path} className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between items-center text-xs">
-              <div>
-                <div className="font-semibold text-white">{m.name}</div>
-                <div className="font-mono text-[11px] text-slate-400">{m.path}</div>
-              </div>
-              <span className="text-slate-300 font-mono">{m.size_gb} GB</span>
-            </div>
+      {/* Add Local LLM via Hugging Face */}
+      <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-5 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-white">Add Local LLM from Hugging Face</h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Enter a Hugging Face repo ID (e.g. <code className="text-slate-300">Qwen/Qwen2.5-3B-Instruct-GGUF</code>), repo URL, or direct <code className="text-slate-300">.gguf</code> URL. Downloads into <code className="text-slate-300">~/.autobots/models/</code>.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {HF_SUGGESTIONS.map((s) => (
+            <button
+              key={s}
+              onClick={() => handleInspectHf(s)}
+              className="text-[11px] px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 font-mono"
+            >
+              {s}
+            </button>
           ))}
         </div>
+
+        <div className="flex gap-2">
+          <input
+            value={hfQuery}
+            onChange={(e) => setHfQuery(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && handleInspectHf()}
+            placeholder="owner/repo or https://huggingface.co/owner/repo"
+            className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-mono text-white"
+          />
+          <button
+            onClick={() => handleInspectHf()}
+            disabled={hfLoading || !hfQuery.trim()}
+            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1.5"
+          >
+            <Search className="w-3.5 h-3.5" /> {hfLoading ? 'Scanning...' : 'Inspect Repo'}
+          </button>
+        </div>
+
+        {activeDownloads.length > 0 && (
+          <div className="space-y-2">
+            {activeDownloads.map((dl) => (
+              <div key={dl.id} className="rounded-lg bg-slate-950 border border-indigo-500/40 p-3 space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-mono text-white">{dl.filename}</span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-indigo-300 font-mono">{dl.percent}%</span>
+                    <button
+                      onClick={() => api.cancelDownload(dl.id)}
+                      className="text-rose-400 hover:text-rose-300 flex items-center gap-1"
+                    >
+                      <XCircle className="w-3.5 h-3.5" /> Cancel
+                    </button>
+                  </div>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div className="h-full bg-indigo-500 transition-all" style={{ width: `${dl.percent}%` }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {hfFiles.length > 0 && (
+          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+            <div className="text-xs font-semibold text-slate-300">
+              GGUF Files in <span className="font-mono text-indigo-300">{hfRepoId}</span> ({hfFiles.length})
+            </div>
+            {hfFiles.map((f) => {
+              const dl = Object.values(mergedDownloads).find((d) => d.filename === f.filename);
+              const isBusy = dl && (dl.status === 'downloading' || dl.status === 'starting');
+              return (
+                <div
+                  key={f.url}
+                  className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div>
+                    <div className="font-mono font-semibold text-white">{f.filename}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      {f.size_gb} GB ·{' '}
+                      <span
+                        className={
+                          f.ram_hint.includes('8 GB M2')
+                            ? 'text-emerald-300'
+                            : f.ram_hint.includes('Tight')
+                              ? 'text-amber-300'
+                              : 'text-rose-300'
+                        }
+                      >
+                        {f.ram_hint}
+                      </span>
+                    </div>
+                  </div>
+                  {f.installed ? (
+                    <span className="text-emerald-400 font-semibold flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Installed
+                    </span>
+                  ) : isBusy ? (
+                    <span className="text-indigo-300 font-mono">{dl.percent}%</span>
+                  ) : (
+                    <button
+                      onClick={() => handleDownloadHf(f)}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center gap-1"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Download
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Detected GGUFs with Delete */}
+      <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-5 space-y-3">
+        <h2 className="text-base font-semibold text-white">Detected Local GGUF Models ({models.length})</h2>
+        {models.length === 0 ? (
+          <p className="text-xs text-slate-400">No local GGUF models detected yet. Download one from Hugging Face above.</p>
+        ) : (
+          <div className="space-y-2">
+            {models.map((m) => (
+              <div
+                key={m.path}
+                className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex justify-between items-center gap-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold text-white">
+                    {m.name}{' '}
+                    {m.is_embedding && (
+                      <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                        Embedding
+                      </span>
+                    )}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-400 truncate">{m.path}</div>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className="text-slate-300 font-mono">{m.size_gb} GB</span>
+                  <button
+                    onClick={() => handleDeleteModel(m)}
+                    title={`Delete ${m.name}`}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-950/70 hover:bg-rose-900 text-rose-200 border border-rose-500/30 flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Delete
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -182,7 +182,7 @@ export function App() {
         {nav === 'swarm' && <SwarmPage wsTick={wsTick} />}
         {nav === 'chat' && <ChatPage approvals={approvals} onRefreshApprovals={refreshGlobal} />}
         {nav === 'studio' && <LibraryStudioPage />}
-        {nav === 'models' && <ModelsPage onRefreshGlobal={refreshGlobal} />}
+        {nav === 'models' && <ModelsPage downloads={downloads} onRefreshGlobal={refreshGlobal} />}
         {nav === 'memory' && <MemoryCronPage />}
         {nav === 'guide' && <GuidePage />}
         {nav === 'settings' && <SettingsPage onRefreshGlobal={refreshGlobal} />}

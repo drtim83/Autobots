@@ -32,10 +32,19 @@ export const api = {
   testTelegram: (value?: string) => req<{ ok: boolean; username?: string; error?: string }>('/api/prerequisites/test-telegram', { method: 'POST', body: JSON.stringify({ value }) }),
 
   llamaStatus: () => req<import('./types').LlamaStatus>('/api/llama/status'),
-  llamaModels: () => req<{ models: import('./types').LocalModel[] }>('/api/llama/models'),
+  llamaModels: () => req<{ models: import('./types').LocalModel[]; downloads?: Record<string, import('./types').DownloadState> }>('/api/llama/models'),
   llamaStart: (body: { model_path?: string; ctx_size?: number; gpu_layers?: number }) =>
     req<import('./types').LlamaStatus>('/api/llama/start', { method: 'POST', body: JSON.stringify(body) }),
   llamaStop: () => req<import('./types').LlamaStatus>('/api/llama/stop', { method: 'POST' }),
+  deleteLlamaModel: (path: string) =>
+    req<{ deleted: string; path: string; freed_mb: number }>('/api/llama/models/delete', { method: 'POST', body: JSON.stringify({ path }) }),
+  inspectHfModels: (query: string) =>
+    req<{ repo_id: string; files: Array<{ filename: string; size_gb: number; ram_hint: string; url: string; installed: boolean }> }>(
+      '/api/llama/hf/inspect',
+      { method: 'POST', body: JSON.stringify({ query }) },
+    ),
+  downloadHfModel: (url: string, filename?: string) =>
+    req<{ status: string; id: string; filename: string }>('/api/llama/hf/download', { method: 'POST', body: JSON.stringify({ url, filename }) }),
 
   listBots: () => req<{ bots: import('./types').Bot[] }>('/api/bots'),
   createBot: (body: Record<string, unknown>) => req<import('./types').Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),

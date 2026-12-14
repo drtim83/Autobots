@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import platform
+import re
 import shutil
 import ssl
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import certifi
 import httpx
@@ -273,6 +275,158 @@ class PrerequisiteManager:
             return {"status": "cancelling", "id": catalog_id}
         return {"status": "not_running", "id": catalog_id}
 
+    @staticmethod
+    def parse_hf_input(raw: str) -> dict[str, str]:
+        """Parse a Hugging Face repo ID, repo URL, or direct .gguf file URL."""
+        s = raw.strip()
+        if not s:
+            raise ValueError("Enter a Hugging Face repo ID (e.g. Qwen/Qwen2.5-3B-Instruct-GGUF) or URL.")
+
+        if s.startswith(("http://", "https://")):
+            parsed = urlparse(s)
+            if parsed.scheme != "https" or parsed.netloc.lower() not in ("huggingface.co", "www.huggingface.co"):
+                raise ValueError("URL must be an https://huggingface.co/... link.")
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) < 2:
+                raise ValueError("Invalid Hugging Face URL; expected /<owner>/<repo>.")
+            owner, repo = parts[0], parts[1]
+            repo_id = f"{owner}/{repo}"
+            if len(parts) >= 5 and parts[2] in ("resolve", "blob"):
+                rev = parts[3]
+                subpath = "/".join(parts[4:])
+                if not subpath.lower().endswith(".gguf"):
+                    raise ValueError("Direct file URL must point to a .gguf file.")
+                filename = Path(subpath).name
+                return {
+                    "kind": "direct_file",
+                    "repo_id": repo_id,
+                    "filename": filename,
+                    "url": f"https://huggingface.co/{repo_id}/resolve/{rev}/{subpath}",
+                }
+            return {"kind": "repo", "repo_id": repo_id}
+
+        # Repo ID like owner/repo
+        if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", s):
+            return {"kind": "repo", "repo_id": s}
+
+        raise ValueError("Invalid Hugging Face input. Use 'owner/repo' or an https://huggingface.co/... URL.")
+
+    @staticmethod
+    def _ram_hint(size_gb: float) -> str:
+        if size_gb <= 3.5:
+            return "8 GB M2 Friendly"
+        if size_gb <= 5.0:
+            return "Tight on 8 GB"
+        return "16 GB+ Recommended"
+
+    def _hf_headers(self) -> dict[str, str]:
+        tok = self.cfg_mgr.get_secret("HF_TOKEN").strip()
+        return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+    async def inspect_huggingface_models(self, repo_or_url: str) -> dict[str, Any]:
+        info = self.parse_hf_input(repo_or_url)
+        existing = {m["name"].lower(): m["path"] for m in self.llama_mgr.list_local_models()}
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        headers = self._hf_headers()
+
+        if info["kind"] == "direct_file":
+            fn = info["filename"]
+            if "mmproj" in fn.lower() or "clip" in fn.lower() or fn.lower().startswith("ggml-vocab-"):
+                raise ValueError(f"'{fn}' is a CLIP/vocab sidecar, not a runnable chat LLM.")
+            size_bytes = 0
+            async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, verify=ssl_ctx, headers=headers) as client:
+                resp = await client.head(info["url"])
+                if resp.status_code >= 400:
+                    raise ValueError(f"Hugging Face returned HTTP {resp.status_code} for {fn}")
+                size_bytes = int(resp.headers.get("content-length") or 0)
+            size_gb = round(size_bytes / (1024**3), 2)
+            return {
+                "repo_id": info["repo_id"],
+                "files": [
+                    {
+                        "filename": fn,
+                        "size_bytes": size_bytes,
+                        "size_gb": size_gb,
+                        "ram_hint": self._ram_hint(size_gb) if size_gb else "Unknown size",
+                        "url": info["url"],
+                        "installed": fn.lower() in existing,
+                    }
+                ],
+            }
+
+        repo_id = info["repo_id"]
+        api_url = f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true"
+        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0, verify=ssl_ctx, headers=headers) as client:
+            resp = await client.get(api_url)
+            if resp.status_code == 404:
+                raise ValueError(f"Hugging Face repository '{repo_id}' not found or private (add HF_TOKEN if gated).")
+            if resp.status_code >= 400:
+                raise ValueError(f"Hugging Face API error: HTTP {resp.status_code}")
+            items = resp.json()
+
+        files: list[dict[str, Any]] = []
+        for it in items:
+            if it.get("type") != "file":
+                continue
+            rpath = str(it.get("path") or "")
+            fn = Path(rpath).name
+            low = fn.lower()
+            if not low.endswith(".gguf"):
+                continue
+            if low.startswith("ggml-vocab-") or "mmproj" in low or "clip" in low:
+                continue
+            size_bytes = int(it.get("size") or 0)
+            size_gb = round(size_bytes / (1024**3), 2)
+            files.append(
+                {
+                    "filename": fn,
+                    "path_in_repo": rpath,
+                    "size_bytes": size_bytes,
+                    "size_gb": size_gb,
+                    "ram_hint": self._ram_hint(size_gb) if size_gb else "Unknown size",
+                    "url": f"https://huggingface.co/{repo_id}/resolve/main/{rpath}",
+                    "installed": fn.lower() in existing,
+                }
+            )
+        files.sort(key=lambda f: f["size_bytes"])
+        return {"repo_id": repo_id, "files": files}
+
+    def start_custom_hf_download(self, url: str, filename: str | None = None) -> dict[str, Any]:
+        parsed = self.parse_hf_input(url)
+        if parsed["kind"] != "direct_file":
+            raise ValueError("Download URL must point directly to a .gguf file on huggingface.co.")
+        clean_name = Path(filename or parsed["filename"]).name
+        low = clean_name.lower()
+        if not low.endswith(".gguf"):
+            raise ValueError("Filename must end with .gguf.")
+        if "mmproj" in low or "clip" in low or low.startswith("ggml-vocab-"):
+            raise ValueError(f"'{clean_name}' is a CLIP/vocab sidecar, not a runnable chat LLM.")
+
+        slug = re.sub(r"[^a-z0-9._-]+", "-", clean_name.lower()).strip("-")
+        cid = f"hf-{slug}"
+        if cid in self._download_tasks and not self._download_tasks[cid].done():
+            return {"status": "already_running", "id": cid, "filename": clean_name}
+
+        kind = "embedding" if ("embed" in low or "bge" in low) else "chat"
+        entry = {
+            "id": cid,
+            "filename": clean_name,
+            "url": parsed["url"],
+            "kind": kind,
+        }
+        self._download_status[cid] = {
+            "id": cid,
+            "filename": clean_name,
+            "status": "starting",
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "percent": 0.0,
+            "error": "",
+        }
+        task = asyncio.create_task(self._download_worker(entry))
+        self._download_tasks[cid] = task
+        return {"status": "started", "id": cid, "filename": clean_name}
+
     async def _download_worker(self, entry: dict[str, Any]) -> None:
         cid = entry["id"]
         dest = self.cfg_mgr.models_dir / entry["filename"]
@@ -280,7 +434,7 @@ class PrerequisiteManager:
         try:
             ssl_ctx = ssl.create_default_context(cafile=certifi.where())
             async with httpx.AsyncClient(
-                follow_redirects=True, timeout=None, verify=ssl_ctx
+                follow_redirects=True, timeout=None, verify=ssl_ctx, headers=self._hf_headers()
             ) as client:
                 async with client.stream("GET", entry["url"]) as resp:
                     resp.raise_for_status()

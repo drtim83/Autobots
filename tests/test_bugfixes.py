@@ -193,3 +193,60 @@ def test_sanitize_ssl_env_replaces_missing_cert_file(monkeypatch: pytest.MonkeyP
     sanitize_ssl_env()
     assert Path(os.environ["SSL_CERT_FILE"]).is_file()
     assert "REQUESTS_CA_BUNDLE" not in os.environ
+
+
+@pytest.mark.asyncio
+async def test_delete_local_model_removes_hf_symlink_and_unreferenced_blob(tmp_home: Path) -> None:
+    cfg = ConfigManager(tmp_home)
+    hf_dir = tmp_home / "hf_del"
+    blobs = hf_dir / "blobs"
+    snaps = hf_dir / "snapshots" / "s1"
+    blobs.mkdir(parents=True)
+    snaps.mkdir(parents=True)
+
+    blob = blobs / "deadbeef"
+    blob.write_bytes(b"GGUF" + b"\x00" * (11 * 1024 * 1024))
+    sym = snaps / "Mini-3B-Q4_K_M.gguf"
+    sym.symlink_to(blob)
+
+    # Arbitrary non-model file outside detected models must be rejected
+    other = tmp_home / "keep_me.txt"
+    other.write_text("do not delete")
+
+    cfg.save_config({"extra_model_dirs": [str(hf_dir)], "default_local_model": str(sym)})
+    llama = LlamaManager(cfg)
+
+    with pytest.raises(PermissionError):
+        await llama.delete_model(str(other))
+    assert other.exists()
+
+    res = await llama.delete_model(str(sym))
+    assert res["deleted"] == "Mini-3B-Q4_K_M.gguf"
+    assert res["freed_mb"] >= 10.0
+    assert not sym.exists()
+    assert not blob.exists()
+    assert cfg.config.default_local_model == ""
+
+
+def test_parse_hf_input_and_custom_hf_download_validation(tmp_home: Path) -> None:
+    from autobots.prerequisites import PrerequisiteManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    pm = PrerequisiteManager(cfg, LlamaManager(cfg), WSHub())
+
+    r1 = pm.parse_hf_input("Qwen/Qwen2.5-3B-Instruct-GGUF")
+    assert r1 == {"kind": "repo", "repo_id": "Qwen/Qwen2.5-3B-Instruct-GGUF"}
+
+    r2 = pm.parse_hf_input("https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF")
+    assert r2 == {"kind": "repo", "repo_id": "Qwen/Qwen2.5-3B-Instruct-GGUF"}
+
+    r3 = pm.parse_hf_input("https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/blob/main/qwen.gguf")
+    assert r3["kind"] == "direct_file"
+    assert r3["url"] == "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen.gguf"
+
+    with pytest.raises(ValueError):
+        pm.parse_hf_input("https://evil.example.com/model.gguf")
+
+    with pytest.raises(ValueError):
+        pm.start_custom_hf_download("https://huggingface.co/owner/repo/resolve/main/mmproj-f16.gguf")

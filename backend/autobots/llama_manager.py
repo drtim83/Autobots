@@ -273,3 +273,59 @@ class LlamaManager:
         async with self._lock:
             await self._stop_unlocked()
         return await self.status()
+
+    async def delete_model(self, model_path: str) -> dict[str, Any]:
+        """Safely delete a detected local GGUF model (including unreferenced HF blobs)."""
+        detected = self.list_local_models()
+        target_req = Path(model_path).expanduser()
+        target_resolved = target_req.resolve()
+
+        matched = next(
+            (
+                m
+                for m in detected
+                if Path(m["path"]) == target_req or Path(m["path"]).resolve() == target_resolved
+            ),
+            None,
+        )
+        if not matched:
+            raise PermissionError("Model path is not among detected local GGUF models.")
+
+        target = Path(matched["path"])
+        resolved = target.resolve()
+
+        # Stop llama-server if this model is currently running or configured as default
+        cur_default = self.cfg_mgr.config.default_local_model
+        is_running_target = self._current_model and Path(self._current_model).resolve() == resolved
+        is_default_target = cur_default and Path(cur_default).expanduser().resolve() == resolved
+        if is_running_target:
+            await self.stop()
+        if is_default_target:
+            self.cfg_mgr.save_config({"default_local_model": ""})
+
+        freed_bytes = resolved.stat().st_size if resolved.exists() else 0
+
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+            # Clean up HF blob only if no other snapshot symlink still references it
+            if resolved.parent.name == "blobs" and resolved.exists():
+                snaps_root = resolved.parent.parent / "snapshots"
+                still_referenced = False
+                if snaps_root.is_dir():
+                    for p in snaps_root.rglob("*"):
+                        try:
+                            if p.is_symlink() and p.resolve() == resolved:
+                                still_referenced = True
+                                break
+                        except OSError:
+                            continue
+                if not still_referenced:
+                    resolved.unlink(missing_ok=True)
+        elif target.exists():
+            target.unlink()
+
+        return {
+            "deleted": target.name,
+            "path": str(target),
+            "freed_mb": round(freed_bytes / (1024 * 1024), 1),
+        }

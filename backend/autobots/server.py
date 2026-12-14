@@ -84,6 +84,19 @@ class LlamaStartReq(BaseModel):
     port: int | None = None
 
 
+class LlamaDeleteReq(BaseModel):
+    path: str
+
+
+class HfInspectReq(BaseModel):
+    query: str
+
+
+class HfDownloadReq(BaseModel):
+    url: str
+    filename: str | None = None
+
+
 class GuidedSkillReq(BaseModel):
     name: str
     description: str
@@ -310,7 +323,33 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
 
     @app.get("/api/llama/models")
     async def llama_models() -> dict[str, Any]:
-        return {"models": rt.llama_mgr.list_local_models()}
+        return {
+            "models": rt.llama_mgr.list_local_models(),
+            "downloads": rt.prereq_mgr._download_status,
+        }
+
+    @app.post("/api/llama/models/delete")
+    async def llama_delete_model(req: LlamaDeleteReq) -> dict[str, Any]:
+        try:
+            return await rt.llama_mgr.delete_model(req.path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/llama/hf/inspect")
+    async def llama_hf_inspect(req: HfInspectReq) -> dict[str, Any]:
+        try:
+            return await rt.prereq_mgr.inspect_huggingface_models(req.query)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/llama/hf/download")
+    async def llama_hf_download(req: HfDownloadReq) -> dict[str, Any]:
+        try:
+            return rt.prereq_mgr.start_custom_hf_download(req.url, req.filename)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/llama/start")
     async def llama_start(req: LlamaStartReq) -> dict[str, Any]:
