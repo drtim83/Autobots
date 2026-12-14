@@ -12,15 +12,20 @@ export function SwarmPage({ wsTick }: { wsTick: number }) {
   const [coordId, setCoordId] = useState('optimus');
   const [workerIds, setWorkerIds] = useState<string[]>(['wheeljack', 'perceptor', 'bumblebee']);
   const [launching, setLaunching] = useState(false);
+  const [error, setError] = useState('');
 
   const loadRuns = async (pickId?: string) => {
-    const [bRes, sRes] = await Promise.all([api.listBots(), api.listSwarms()]);
-    setBots(bRes.bots);
-    setRuns(sRes.runs);
-    const target = pickId || activeRun?.id || sRes.runs[0]?.id;
-    if (target) {
-      const full = await api.getSwarm(target);
-      setActiveRun(full);
+    try {
+      const [bRes, sRes] = await Promise.all([api.listBots(), api.listSwarms()]);
+      setBots(bRes.bots);
+      setRuns(sRes.runs);
+      const target = pickId || activeRun?.id || sRes.runs[0]?.id;
+      if (target) {
+        const full = await api.getSwarm(target);
+        setActiveRun(full);
+      }
+    } catch (err) {
+      setError(`Failed to load swarms: ${err}`);
     }
   };
 
@@ -31,14 +36,17 @@ export function SwarmPage({ wsTick }: { wsTick: number }) {
   const handleLaunch = async () => {
     if (!goal.trim()) return;
     setLaunching(true);
+    setError('');
     try {
       const run = await api.startSwarm({
         goal: goal.trim(),
         coordinator_bot_id: coordId,
-        worker_bot_ids: workerIds,
+        worker_bot_ids: workerIds.filter((id) => id !== coordId),
       });
       setGoal('');
       await loadRuns(run.id);
+    } catch (err) {
+      setError(`Failed to launch swarm: ${err}`);
     } finally {
       setLaunching(false);
     }
@@ -106,6 +114,7 @@ export function SwarmPage({ wsTick }: { wsTick: number }) {
             {launching ? 'Launching...' : 'Launch /swarm'}
           </button>
         </div>
+        {error && <p className="text-xs text-rose-400">{error}</p>}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

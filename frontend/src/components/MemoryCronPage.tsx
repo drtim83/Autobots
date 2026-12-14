@@ -17,16 +17,22 @@ export function MemoryCronPage() {
   const [cronName, setCronName] = useState('');
   const [cronExpr, setCronExpr] = useState('0 9 * * *');
   const [cronPrompt, setCronPrompt] = useState('');
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
 
   const load = async () => {
-    const [bRes, mRes, cRes] = await Promise.all([
-      api.listBots(),
-      api.listMemories(undefined, memQuery),
-      api.listCron(),
-    ]);
-    setBots(bRes.bots);
-    setMemories(mRes.memories);
-    setJobs(cRes.jobs);
+    try {
+      const [bRes, mRes, cRes] = await Promise.all([
+        api.listBots(),
+        api.listMemories(undefined, memQuery),
+        api.listCron(),
+      ]);
+      setBots(bRes.bots);
+      setMemories(mRes.memories);
+      setJobs(cRes.jobs);
+    } catch (err) {
+      setError(`Failed to load: ${err}`);
+    }
   };
 
   useEffect(() => {
@@ -35,18 +41,43 @@ export function MemoryCronPage() {
 
   const handleAddMemory = async () => {
     if (!memContent.trim()) return;
-    await api.addMemory({ bot_id: memBot, content: memContent.trim(), tags: memTags, importance: 7 });
-    setMemContent('');
-    setMemTags('');
-    await load();
+    setError('');
+    try {
+      await api.addMemory({ bot_id: memBot, content: memContent.trim(), tags: memTags, importance: 7 });
+      setMemContent('');
+      setMemTags('');
+      setNotice('Memory saved.');
+      await load();
+    } catch (err) {
+      setError(`Failed to save memory: ${err}`);
+    }
   };
 
   const handleAddCron = async () => {
     if (!cronName.trim() || !cronPrompt.trim()) return;
-    await api.createCron({ bot_id: cronBot, name: cronName, cron_expr: cronExpr, prompt: cronPrompt });
-    setCronName('');
-    setCronPrompt('');
-    await load();
+    setError('');
+    try {
+      await api.createCron({ bot_id: cronBot, name: cronName, cron_expr: cronExpr, prompt: cronPrompt });
+      setCronName('');
+      setCronPrompt('');
+      setNotice('Cron job scheduled.');
+      await load();
+    } catch (err) {
+      setError(`Cron error: ${err}`);
+    }
+  };
+
+  const handleRunCron = async (id: string) => {
+    setError('');
+    setNotice('Running cron job...');
+    try {
+      await api.runCron(id);
+      setNotice('Cron job completed.');
+      await load();
+    } catch (err) {
+      setNotice('');
+      setError(`Cron run failed: ${err}`);
+    }
   };
 
   return (
@@ -58,6 +89,17 @@ export function MemoryCronPage() {
         </p>
       </div>
 
+      {notice && (
+        <div className="rounded-lg bg-emerald-950/50 border border-emerald-500/30 px-4 py-2 text-xs text-emerald-200">
+          {notice}
+        </div>
+      )}
+      {error && (
+        <div className="rounded-lg bg-rose-950/50 border border-rose-500/30 px-4 py-2 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Memory */}
         <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-5 space-y-4">
@@ -68,6 +110,7 @@ export function MemoryCronPage() {
             <input
               value={memQuery}
               onChange={(e) => setMemQuery(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && load()}
               placeholder="Search FTS5 memories..."
               className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-white"
             />
@@ -192,7 +235,7 @@ export function MemoryCronPage() {
                 <p className="text-xs text-slate-400">{j.prompt}</p>
                 <div className="flex items-center gap-2 pt-1">
                   <button
-                    onClick={() => api.runCron(j.id).then(load)}
+                    onClick={() => handleRunCron(j.id)}
                     className="text-xs px-2 py-1 rounded bg-indigo-600/30 text-indigo-200 flex items-center gap-1"
                   >
                     <Play className="w-3 h-3" /> Run Now

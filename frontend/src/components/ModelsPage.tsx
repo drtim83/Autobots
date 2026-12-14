@@ -16,6 +16,8 @@ export function ModelsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void })
     const [st, mods] = await Promise.all([api.llamaStatus(), api.llamaModels()]);
     setStatus(st);
     setModels(mods.models);
+    setCtxSize(st.ctx_size || 4096);
+    setGpuLayers(st.gpu_layers ?? 99);
     if (!selectedModel) {
       const chat = mods.models.find((m) => !m.is_embedding);
       if (st.model_path) setSelectedModel(st.model_path);
@@ -47,10 +49,13 @@ export function ModelsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void })
 
   const handleStop = async () => {
     setBusy(true);
+    setError('');
     try {
       const st = await api.llamaStop();
       setStatus(st);
       onRefreshGlobal();
+    } catch (err) {
+      setError(String(err));
     } finally {
       setBusy(false);
     }

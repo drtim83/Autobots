@@ -9,6 +9,8 @@ import {
   Send,
   Terminal,
   XCircle,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { api } from '../api';
 import type { DownloadState, PrereqReport } from '../types';
@@ -25,9 +27,11 @@ export function SetupWizardPage({ downloads, onRefreshGlobal }: Props) {
   const [installOutput, setInstallOutput] = useState('');
 
   const [geminiKey, setGeminiKey] = useState('');
+  const [showGemini, setShowGemini] = useState(false);
   const [geminiStatus, setGeminiStatus] = useState<string | null>(null);
 
   const [tgToken, setTgToken] = useState('');
+  const [showTg, setShowTg] = useState(false);
   const [tgUserId, setTgUserId] = useState('');
   const [tgStatus, setTgStatus] = useState<string | null>(null);
 
@@ -269,13 +273,23 @@ export function SetupWizardPage({ downloads, onRefreshGlobal }: Props) {
                 <li>Create an API key in Google AI Studio (aistudio.google.com).</li>
                 <li>Paste it below (stored locally in <code className="text-slate-300">~/.autobots/.env</code> with chmod 0600).</li>
               </ol>
-              <input
-                type="password"
-                value={geminiKey}
-                onChange={(e) => setGeminiKey(e.target.value)}
-                placeholder="Paste GEMINI_API_KEY (leave blank to test saved key)"
-                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-white"
-              />
+              <div className="flex gap-1.5">
+                <input
+                  type={showGemini ? 'text' : 'password'}
+                  value={geminiKey}
+                  onChange={(e) => setGeminiKey(e.target.value)}
+                  placeholder="Paste GEMINI_API_KEY (leave blank to test saved key)"
+                  className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowGemini((v) => !v)}
+                  title={showGemini ? 'Hide key' : 'Show key'}
+                  className="px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                >
+                  {showGemini ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
               <button
                 onClick={handleSaveAndTestGemini}
                 className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white"
@@ -294,13 +308,23 @@ export function SetupWizardPage({ downloads, onRefreshGlobal }: Props) {
                 <li>Message <code className="text-slate-300">@BotFather</code> on Telegram → <code className="text-slate-300">/newbot</code> to get a Bot Token.</li>
                 <li>Message <code className="text-slate-300">@userinfobot</code> to get your numeric Telegram User ID (for strict allowlist security).</li>
               </ol>
-              <input
-                type="password"
-                value={tgToken}
-                onChange={(e) => setTgToken(e.target.value)}
-                placeholder="Paste TELEGRAM_BOT_TOKEN"
-                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-white"
-              />
+              <div className="flex gap-1.5">
+                <input
+                  type={showTg ? 'text' : 'password'}
+                  value={tgToken}
+                  onChange={(e) => setTgToken(e.target.value)}
+                  placeholder="Paste TELEGRAM_BOT_TOKEN"
+                  className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowTg((v) => !v)}
+                  title={showTg ? 'Hide token' : 'Show token'}
+                  className="px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                >
+                  {showTg ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
               <input
                 type="text"
                 value={tgUserId}

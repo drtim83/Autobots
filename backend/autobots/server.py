@@ -556,7 +556,7 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
     @app.get("/api/memory")
     async def search_memory(bot_id: str | None = None, query: str = "") -> dict[str, Any]:
         if query.strip():
-            items = await rt.memory.recall(bot_id or "shared", query, limit=30)
+            items = await rt.memory.recall(bot_id, query, limit=30)
         else:
             items = await rt.memory.list_memories(bot_id=bot_id, limit=100)
         return {"memories": items}

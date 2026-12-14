@@ -359,13 +359,20 @@ export function BotsPage({ onChanged }: { onChanged: () => void }) {
                     </button>
                   ))}
                 </div>
-                <button
-                  onClick={saveMarkdown}
-                  disabled={saving}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1"
-                >
-                  <Save className="w-3.5 h-3.5" /> Save {activeMd}
-                </button>
+                <div className="flex items-center gap-2">
+                  {mdDraft !== (selected.files[activeMd] || '') && (
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                      Unsaved changes
+                    </span>
+                  )}
+                  <button
+                    onClick={saveMarkdown}
+                    disabled={saving}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1"
+                  >
+                    <Save className="w-3.5 h-3.5" /> Save {activeMd}
+                  </button>
+                </div>
               </div>
               <textarea
                 rows={12}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Save, Plus, Trash2, Shield } from 'lucide-react';
+import { Save, Plus, Trash2, Shield, Eye, EyeOff } from 'lucide-react';
 import { api } from '../api';
 
 interface McpEntry {
@@ -21,6 +21,10 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
     error: '',
   });
   const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [showGemini, setShowGemini] = useState(false);
+  const [showTg, setShowTg] = useState(false);
+  const [testResult, setTestResult] = useState('');
 
   const load = async () => {
     const s = await api.getSettings();
@@ -37,33 +41,61 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
   }, []);
 
   const handleSave = async () => {
-    const secrets: Record<string, string> = {};
-    if (geminiKey.trim()) secrets.GEMINI_API_KEY = geminiKey.trim();
-    if (tgToken.trim()) secrets.TELEGRAM_BOT_TOKEN = tgToken.trim();
+    setError('');
+    setNotice('');
+    try {
+      const secrets: Record<string, string> = {};
+      if (geminiKey.trim()) secrets.GEMINI_API_KEY = geminiKey.trim();
+      if (tgToken.trim()) secrets.TELEGRAM_BOT_TOKEN = tgToken.trim();
 
-    const ids = allowedIds
-      .split(',')
-      .map((s) => parseInt(s.trim(), 10))
-      .filter((n) => !Number.isNaN(n));
-    const rootList = roots
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
+      const ids = allowedIds
+        .split(',')
+        .map((s) => parseInt(s.trim(), 10))
+        .filter((n) => !Number.isNaN(n));
+      const rootList = roots
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-    await api.updateSettings({
-      secrets,
-      config: {
-        telegram_allowed_user_ids: ids,
-        allowed_workspace_roots: rootList,
-        mcp_servers: mcpServers,
-      },
-      restart_telegram: Boolean(tgToken.trim()),
-    });
-    setGeminiKey('');
-    setTgToken('');
-    setNotice('Settings saved cleanly.');
-    await load();
-    onRefreshGlobal();
+      await api.updateSettings({
+        secrets,
+        config: {
+          telegram_allowed_user_ids: ids,
+          allowed_workspace_roots: rootList,
+          mcp_servers: mcpServers,
+        },
+        restart_telegram:
+          Boolean(tgToken.trim()) ||
+          (!tgState.running && Boolean(masked.TELEGRAM_BOT_TOKEN?.configured)),
+      });
+      setGeminiKey('');
+      setTgToken('');
+      setNotice('Settings saved cleanly.');
+      await load();
+      onRefreshGlobal();
+    } catch (err) {
+      setError(`Failed to save settings: ${err}`);
+    }
+  };
+
+  const handleTestGemini = async () => {
+    setTestResult('Testing Gemini API...');
+    try {
+      const res = await api.testGemini(geminiKey.trim() || undefined);
+      setTestResult(res.ok ? `Gemini OK: "${res.reply}"` : `Gemini failed: ${res.error}`);
+    } catch (err) {
+      setTestResult(`Gemini error: ${err}`);
+    }
+  };
+
+  const handleTestTelegram = async () => {
+    setTestResult('Testing Telegram Bot...');
+    try {
+      const res = await api.testTelegram(tgToken.trim() || undefined);
+      setTestResult(res.ok ? `Telegram OK: @${res.username}` : `Telegram failed: ${res.error}`);
+    } catch (err) {
+      setTestResult(`Telegram error: ${err}`);
+    }
   };
 
   return (
@@ -85,28 +117,63 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
             <label className="text-xs text-slate-400">
               GEMINI_API_KEY ({masked.GEMINI_API_KEY?.configured ? masked.GEMINI_API_KEY.preview : 'not set'})
             </label>
-            <input
-              type="password"
-              value={geminiKey}
-              onChange={(e) => setGeminiKey(e.target.value)}
-              placeholder="Enter new key to update"
-              className="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
-            />
+            <div className="mt-1 flex gap-1.5">
+              <input
+                type={showGemini ? 'text' : 'password'}
+                value={geminiKey}
+                onChange={(e) => setGeminiKey(e.target.value)}
+                placeholder="Paste or type GEMINI_API_KEY"
+                className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+              />
+              <button
+                type="button"
+                onClick={() => setShowGemini((v) => !v)}
+                title={showGemini ? 'Hide key' : 'Show key'}
+                className="px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              >
+                {showGemini ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={handleTestGemini}
+                className="px-2.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-[11px] font-semibold text-indigo-200"
+              >
+                Test
+              </button>
+            </div>
           </div>
 
           <div>
             <label className="text-xs text-slate-400">
               TELEGRAM_BOT_TOKEN ({masked.TELEGRAM_BOT_TOKEN?.configured ? masked.TELEGRAM_BOT_TOKEN.preview : 'not set'})
             </label>
-            <input
-              type="password"
-              value={tgToken}
-              onChange={(e) => setTgToken(e.target.value)}
-              placeholder="Enter new bot token to update"
-              className="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
-            />
+            <div className="mt-1 flex gap-1.5">
+              <input
+                type={showTg ? 'text' : 'password'}
+                value={tgToken}
+                onChange={(e) => setTgToken(e.target.value)}
+                placeholder="Paste or type TELEGRAM_BOT_TOKEN"
+                className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+              />
+              <button
+                type="button"
+                onClick={() => setShowTg((v) => !v)}
+                title={showTg ? 'Hide token' : 'Show token'}
+                className="px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              >
+                {showTg ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={handleTestTelegram}
+                className="px-2.5 rounded-lg bg-sky-600/30 hover:bg-sky-600/50 border border-sky-500/40 text-[11px] font-semibold text-sky-200"
+              >
+                Test
+              </button>
+            </div>
           </div>
         </div>
+        {testResult && <div className="text-xs text-indigo-300">{testResult}</div>}
 
         <div className="text-xs text-slate-400">
           Telegram Gateway:{' '}
@@ -188,7 +255,10 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
       </div>
 
       <div className="flex items-center justify-between">
-        <span className="text-xs text-emerald-400">{notice}</span>
+        <div>
+          {notice && <span className="text-xs text-emerald-400">{notice}</span>}
+          {error && <span className="text-xs text-rose-400">{error}</span>}
+        </div>
         <button
           onClick={handleSave}
           className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-semibold text-white flex items-center gap-2"

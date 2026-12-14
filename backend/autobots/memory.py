@@ -68,25 +68,28 @@ class MemoryManager:
 
     async def recall(
         self,
-        bot_id: str,
+        bot_id: str | None,
         query: str,
         limit: int = 6,
     ) -> list[dict[str, Any]]:
         fts_q = _sanitize_fts_query(query)
         candidates: dict[str, dict[str, Any]] = {}
+        scope_filter = "AND (m.bot_id = ? OR m.bot_id = 'shared')" if bot_id else ""
+        plain_filter = "WHERE (bot_id = ? OR bot_id = 'shared')" if bot_id else ""
+        bot_params: tuple[Any, ...] = (bot_id,) if bot_id else ()
 
         if fts_q:
             rows = await self.db.fetchall(
-                """
+                f"""
                 SELECT m.id, m.bot_id, m.content, m.tags, m.importance, m.embedding_json, m.created_at,
                        bm25(memories_fts) AS rank
                 FROM memories_fts
                 JOIN memories m ON m.rowid = memories_fts.rowid
-                WHERE memories_fts MATCH ? AND (m.bot_id = ? OR m.bot_id = 'shared')
+                WHERE memories_fts MATCH ? {scope_filter}
                 ORDER BY rank ASC
                 LIMIT ?
                 """,
-                (fts_q, bot_id, limit * 2),
+                (fts_q, *bot_params, limit * 2),
             )
             for idx, r in enumerate(rows):
                 r["score"] = max(0.1, 1.0 - idx * 0.08) + (r.get("importance", 5) * 0.02)
@@ -95,14 +98,19 @@ class MemoryManager:
         # Optional vector similarity boost if embeddings exist
         query_vec = await self.router.embed(query) if self.router is not None else None
         if query_vec:
+            vec_where = (
+                "WHERE (bot_id = ? OR bot_id = 'shared') AND embedding_json != ''"
+                if bot_id
+                else "WHERE embedding_json != ''"
+            )
             vec_rows = await self.db.fetchall(
-                """
+                f"""
                 SELECT id, bot_id, content, tags, importance, embedding_json, created_at
                 FROM memories
-                WHERE (bot_id = ? OR bot_id = 'shared') AND embedding_json != ''
+                {vec_where}
                 ORDER BY created_at DESC LIMIT 100
                 """,
-                (bot_id,),
+                bot_params,
             )
             for r in vec_rows:
                 try:
@@ -117,14 +125,14 @@ class MemoryManager:
 
         if not candidates:
             recent = await self.db.fetchall(
-                """
+                f"""
                 SELECT id, bot_id, content, tags, importance, created_at
                 FROM memories
-                WHERE bot_id = ? OR bot_id = 'shared'
+                {plain_filter}
                 ORDER BY importance DESC, created_at DESC
                 LIMIT ?
                 """,
-                (bot_id, limit),
+                (*bot_params, limit),
             )
             return recent
 
