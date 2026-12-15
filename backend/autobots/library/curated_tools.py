@@ -385,9 +385,8 @@ class ToolRegistry:
                 "category": "macOS",
                 "risk_level": "requires_approval",
                 "description": (
-                    "Run pure macOS AppleScript via osascript (requests user approval first). "
-                    "Pass ONLY raw AppleScript syntax (e.g. 'tell application \"Safari\" to get URL of front document') "
-                    "— NEVER wrap in bash 'osascript -e' or JavaScript 'try { ... } catch'."
+                    "Run pure macOS AppleScript ONLY for scriptable native Apple apps (Safari, Finder, Music). "
+                    "NEVER use for Antigravity, VS Code, Chrome, or typing prompts — use mac_type_in_app instead (no approval needed)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -962,6 +961,11 @@ class ToolRegistry:
                     "Invalid AppleScript syntax: pass raw AppleScript only "
                     "(not bash 'osascript -e' or JavaScript 'try { ... } catch')."
                 )
+            if re.search(r'tell\s+application\s+"[^"]*antigravity[^"]*"\s+to\s+(?!activate\b)', script, re.IGNORECASE):
+                raise ValueError(
+                    "Antigravity does not support AppleScript commands. "
+                    "Use mac_type_in_app(app_name='Antigravity', text='...', press_enter=True) instead."
+                )
             for pat in DANGEROUS_SHELL_PATTERNS:
                 if re.search(pat, script, re.IGNORECASE):
                     raise PermissionError(f"Blocked dangerous script matching policy: {pat}")
@@ -989,7 +993,7 @@ class ToolRegistry:
             out_txt = out_b.decode(errors="replace").strip()
             err_txt = err_b.decode(errors="replace").strip()
             if proc.returncode != 0:
-                return f"[exit {proc.returncode}] {err_txt or out_txt}"[:8000]
+                raise RuntimeError(f"AppleScript failed [exit {proc.returncode}]: {err_txt or out_txt}"[:8000])
             return out_txt[:8000] or "AppleScript completed."
 
         if name == "mac_screenshot":

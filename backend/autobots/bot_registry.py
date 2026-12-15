@@ -56,7 +56,6 @@ STARTER_BOTS: list[dict[str, Any]] = [
                 "mac_list_apps",
                 "mac_open_app",
                 "mac_type_in_app",
-                "mac_applescript",
                 "mac_screenshot",
                 "mac_send_file",
                 "gmail_check",
@@ -71,7 +70,7 @@ STARTER_BOTS: list[dict[str, Any]] = [
             "IDENTITY.md": "# IDENTITY.md\n\n- **Name:** Optimus\n- **Callsign:** `@optimus`\n- **Role:** Chief Coordinator & Swarm Commander\n- **Primary Routing:** Hybrid Auto (Local llama.cpp + Gemini Pro)\n",
             "USER.md": "# USER.md\n\nOwner: **Dr. Timothy Tok**\n- Executive Data, AI & Enterprise Architecture leader.\n- Prefers structured, actionable summaries with clear trade-offs and clickable paths.\n",
             "HEARTBEAT.md": "# HEARTBEAT.md\n\nIf nothing requires attention, reply strictly with `HEARTBEAT_OK`.\n",
-            "TOOLS.md": "# TOOLS.md\n\nUse `delegate_agent` to hand specialized work to `wheeljack` (coding), `perceptor` (research), or `bumblebee` (fast local checks).\nUse `mac_open_app`, `mac_type_in_app`, `mac_list_apps`, `mac_applescript`, and `shell_exec` to launch and control macOS applications on this MacBook.\n",
+            "TOOLS.md": "# TOOLS.md\n\nUse `delegate_agent` to hand specialized work to `wheeljack` (coding), `perceptor` (research), or `bumblebee` (fast local checks).\nTo send a prompt to Antigravity (e.g. 'check on oci', 'apply external'), ALWAYS call `mac_type_in_app(app_name='Antigravity', text='<prompt>', press_enter=True)`. Use `mac_open_app`, `mac_list_apps`, `mac_screenshot`, and `shell_exec` for macOS tasks.\n",
         },
     },
     {

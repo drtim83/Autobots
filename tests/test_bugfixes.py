@@ -953,6 +953,134 @@ def test_agent_loop_telegram_concise_prompt(tmp_home: Path) -> None:
     assert "## Telegram Reply Style" not in web_prompt
 
 
+@pytest.mark.asyncio
+async def test_mac_applescript_blocks_antigravity_and_raises_on_nonzero_exit(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from autobots.approvals import ApprovalManager
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "osa_ag.db")
+    await db.connect()
+    try:
+        approvals = ApprovalManager(db, WSHub())
+        approval_calls = 0
+
+        async def track_approval(*_a, **_kw):
+            nonlocal approval_calls
+            approval_calls += 1
+            return True
+
+        approvals.request_approval = track_approval  # type: ignore[method-assign]
+        reg = ToolRegistry(cfg, db, MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))), approvals)
+        ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=tmp_home)
+
+        # Antigravity AppleScript commands must be rejected BEFORE requesting approval
+        status, out = await reg.execute(
+            "mac_applescript",
+            {"script": 'tell application "Antigravity" to run command "oci status"'},
+            ctx,
+        )
+        assert status == "error"
+        assert "mac_type_in_app" in out
+        assert approval_calls == 0
+
+        # Non-zero osascript exit on valid AppleScript must return status="error", not "ok"
+        async def fake_exec(*_cmd, **_kw):
+            p = MagicMock()
+            p.returncode = 1
+            p.communicate = lambda **_k: asyncio.sleep(0, result=(b"", b"syntax error (-2740)"))
+            return p
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        status2, out2 = await reg.execute(
+            "mac_applescript",
+            {"script": 'tell application "Safari" to bad syntax'},
+            ctx,
+        )
+        assert status2 == "error"
+        assert "AppleScript failed [exit 1]" in out2
+        assert approval_calls == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_prevents_duplicate_approval_spam(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from autobots.agent_loop import AgentRunner
+    from autobots.approvals import ApprovalManager
+    from autobots.bot_registry import BotRegistry
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolRegistry
+    from autobots.llm_router import LLMResponse, ToolCallRequest
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "no_spam.db")
+    await db.connect()
+    try:
+        ws = WSHub()
+        approvals = ApprovalManager(db, ws)
+        approval_prompts = 0
+
+        async def auto_approve(*_a, **_kw):
+            nonlocal approval_prompts
+            approval_prompts += 1
+            return True
+
+        approvals.request_approval = auto_approve  # type: ignore[method-assign]
+        bots = BotRegistry(cfg)
+        skills = CuratedSkillManager(cfg)
+        llama = LlamaManager(cfg)
+        router = LLMRouter(cfg, llama)
+        mem = MemoryManager(db, router)
+        tools = ToolRegistry(cfg, db, mem, approvals)
+
+        async def fake_exec(*_cmd, **_kw):
+            p = MagicMock()
+            p.returncode = 1
+            p.communicate = lambda **_k: asyncio.sleep(0, result=(b"", b"syntax error (-2740)"))
+            return p
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+        turn_num = 0
+
+        async def spam_same_applescript(**_kw):
+            nonlocal turn_num
+            turn_num += 1
+            return LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCallRequest(
+                        id=f"tc_{turn_num}",
+                        name="mac_applescript",
+                        arguments={"script": 'tell application "Safari" to bad syntax'},
+                    )
+                ],
+                model_used="local",
+                provider="local",
+            )
+
+        router.chat = spam_same_applescript  # type: ignore[method-assign]
+        runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, ws)
+        res = await runner.run_turn("optimus", "Do broken applescript", max_iterations=8)
+        assert approval_prompts == 1
+        assert "AppleScript failed [exit 1]" in res["text"]
+    finally:
+        await db.close()
+
+
+
 
 
 

@@ -103,6 +103,7 @@ class AgentRunner:
                 "instead of claiming you cannot access their computer."
                 " If a tool returns 'Permission denied' or an error (such as missing macOS Accessibility "
                 "permission), DO NOT call the same tool again — stop immediately and explain the exact issue to the user."
+                " To send a prompt or command to Antigravity or type into any Mac app, ALWAYS call mac_type_in_app(app_name='Antigravity', text='...', press_enter=True) — NEVER use mac_applescript."
             )
 
         if channel == "telegram":
@@ -202,8 +203,11 @@ class AgentRunner:
         tool_trace: list[dict[str, Any]] = []
         attachments: list[dict[str, str]] = []
         seen_attach: set[str] = set()
+        seen_outputs: dict[str, tuple[str, str]] = {}
+        all_call_counts: dict[str, int] = {}
         failed_call_counts: dict[str, int] = {}
         last_permission_error = ""
+        approval_tool_count = 0
         final_text = ""
         model_used = ""
         provider_used = ""
@@ -238,6 +242,26 @@ class AgentRunner:
 
             break_outer = False
             for tc in resp.tool_calls:
+                sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, default=str)}"
+                prev = seen_outputs.get(sig)
+                if (
+                    (prev and prev[0] in ("denied", "error"))
+                    or all_call_counts.get(sig, 0) >= 2
+                    or (tc.name == "mac_type_in_app" and bool(last_permission_error))
+                ):
+                    final_text = prev[1] if prev else last_permission_error
+                    break_outer = True
+                    break
+                if tc.name in ("mac_applescript", "shell_exec"):
+                    if approval_tool_count >= 2:
+                        final_text = (
+                            "Stopped after 2 approval-gated tool attempts in one turn. "
+                            "Please refine the request or use a direct tool like mac_type_in_app."
+                        )
+                        break_outer = True
+                        break
+                    approval_tool_count += 1
+
                 await self.ws_hub.broadcast(
                     "tool_call",
                     {
@@ -248,6 +272,8 @@ class AgentRunner:
                     },
                 )
                 status, out = await self.tools.execute(tc.name, tc.arguments, ctx)
+                seen_outputs[sig] = (status, out)
+                all_call_counts[sig] = all_call_counts.get(sig, 0) + 1
                 _, tool_att = extract_attachments(out)
                 for att in tool_att:
                     if att["path"] not in seen_attach:
@@ -273,7 +299,6 @@ class AgentRunner:
                     }
                 )
                 if status in ("denied", "error"):
-                    sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, default=str)}"
                     failed_call_counts[sig] = failed_call_counts.get(sig, 0) + 1
                     is_ax_err = tc.name == "mac_type_in_app" and "accessibility permission" in out.lower()
                     if failed_call_counts[sig] >= 2 or (is_ax_err and last_permission_error):
