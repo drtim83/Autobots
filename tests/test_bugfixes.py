@@ -250,3 +250,101 @@ def test_parse_hf_input_and_custom_hf_download_validation(tmp_home: Path) -> Non
 
     with pytest.raises(ValueError):
         pm.start_custom_hf_download("https://huggingface.co/owner/repo/resolve/main/mmproj-f16.gguf")
+
+
+@pytest.mark.asyncio
+async def test_lock_local_llm_forces_local_and_blocks_gemini_fallback(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from autobots.llm_router import LLMRouter
+
+    cfg = ConfigManager(tmp_home)
+    cfg.set_secrets({"GEMINI_API_KEY": "AIzaDummyTestKey"})
+    cfg.save_config({"lock_local_llm": True})
+    llama = LlamaManager(cfg)
+    router = LLMRouter(cfg, llama)
+
+    async def fake_unhealthy() -> bool:
+        return False
+
+    monkeypatch.setattr(llama, "is_healthy", fake_unhealthy)
+
+    # Even with gemini/pro policy and heavy tools, lock_local_llm forces ("local", "local/llama.cpp")
+    prov, model = await router.choose_provider(
+        policy="pro",
+        messages=[{"role": "user", "content": "x" * 7000}],
+        tools=[{"name": f"t{i}"} for i in range(10)],
+        gemini_tier="pro",
+    )
+    assert prov == "local"
+    assert model == "local/llama.cpp"
+
+    async def fail_start() -> dict:
+        raise RuntimeError("no gguf")
+
+    called_gemini = False
+
+    async def fail_if_gemini(*_a, **_kw):
+        nonlocal called_gemini
+        called_gemini = True
+        raise AssertionError("Gemini must never be called when lock_local_llm is enabled")
+
+    monkeypatch.setattr(llama, "start", fail_start)
+    monkeypatch.setattr(router, "_call_gemini", fail_if_gemini)
+
+    with pytest.raises(RuntimeError, match="Local llama-server could not start automatically"):
+        await router.chat(
+            messages=[{"role": "user", "content": "hi"}],
+            policy="auto",
+        )
+    assert called_gemini is False
+
+
+def test_extract_qwen_tool_call_xml_and_raw_json() -> None:
+    from autobots.llm_router import _extract_json_tool_calls
+
+    valid = {"mac_open_app", "mac_type_in_app"}
+
+    xml_text = '<tool_call>\n{"name": "mac_open_app", "arguments": {"app_name": "Antigravity"}}\n</tool_call>'
+    cleaned, calls = _extract_json_tool_calls(xml_text, valid)
+    assert cleaned == ""
+    assert len(calls) == 1
+    assert calls[0].name == "mac_open_app"
+    assert calls[0].arguments == {"app_name": "Antigravity"}
+
+    raw_text = '{"name": "mac_type_in_app", "arguments": {"app_name": "Antigravity", "text": "apply external"}}'
+    cleaned2, calls2 = _extract_json_tool_calls(raw_text, valid)
+    assert cleaned2 == ""
+    assert len(calls2) == 1
+    assert calls2[0].name == "mac_type_in_app"
+    assert calls2[0].arguments["text"] == "apply external"
+
+
+def test_mac_tools_registered_and_fuzzy_app_resolver(tmp_home: Path) -> None:
+    from autobots.approvals import ApprovalManager
+    from autobots.bot_registry import BotRegistry
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolRegistry, resolve_mac_app
+    from autobots.memory import MemoryManager
+    from autobots.llm_router import LLMRouter
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "t.db")
+    llama = LlamaManager(cfg)
+    reg = ToolRegistry(cfg, db, MemoryManager(db, LLMRouter(cfg, llama)), ApprovalManager(db, WSHub()))
+    names = {t["name"] for t in reg.list_all_tools()}
+    assert {"mac_list_apps", "mac_open_app", "mac_type_in_app", "mac_applescript"}.issubset(names)
+
+    bots = BotRegistry(cfg)
+    optimus = bots.get_bot("optimus")
+    assert optimus is not None
+    assert {"mac_open_app", "mac_type_in_app", "mac_list_apps", "shell_exec"}.issubset(set(optimus["enabled_tools"]))
+
+    fake_apps = [
+        Path("/Applications/Safari.app"),
+        Path("/Applications/Google Chrome.app"),
+        Path("/Applications/Antigravity IDE.app"),
+    ]
+    assert resolve_mac_app("Antigravity", fake_apps) == ("Antigravity IDE", "/Applications/Antigravity IDE.app")
+    assert resolve_mac_app("chrome", fake_apps) == ("Google Chrome", "/Applications/Google Chrome.app")
+    assert resolve_mac_app("Safari.app", fake_apps) == ("Safari", "/Applications/Safari.app")
+

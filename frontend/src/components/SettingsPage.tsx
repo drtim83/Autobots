@@ -27,6 +27,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
   const [testResult, setTestResult] = useState('');
   const [geminiFlash, setGeminiFlash] = useState('gemini-3.5-flash-lite');
   const [geminiPro, setGeminiPro] = useState('gemini-3.5-flash-lite');
+  const [lockLocalLlm, setLockLocalLlm] = useState(false);
   const [availableGeminiModels, setAvailableGeminiModels] = useState<string[]>([
     'gemini-3.5-flash-lite',
     'gemini-3.6-flash',
@@ -43,6 +44,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
     setMcpServers((cfg.mcp_servers as McpEntry[]) || []);
     setGeminiFlash(String(cfg.default_gemini_flash || 'gemini-3.5-flash-lite'));
     setGeminiPro(String(cfg.default_gemini_pro || 'gemini-3.5-flash-lite'));
+    setLockLocalLlm(Boolean(cfg.lock_local_llm));
     setMasked(s.secrets);
     setTgState(s.telegram);
   };
@@ -76,6 +78,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
           mcp_servers: mcpServers,
           default_gemini_flash: geminiFlash.trim() || 'gemini-3.5-flash-lite',
           default_gemini_pro: geminiPro.trim() || 'gemini-3.5-flash-lite',
+          lock_local_llm: lockLocalLlm,
         },
         restart_telegram:
           Boolean(tgToken.trim()) ||
@@ -206,6 +209,25 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
           </div>
         </div>
         {testResult && <div className="text-xs text-indigo-300">{testResult}</div>}
+
+        <div className="pt-2 border-t border-slate-800">
+          <label className="flex items-start gap-3 rounded-lg bg-slate-950/70 border border-slate-800 p-3 cursor-pointer hover:border-indigo-500/40">
+            <input
+              type="checkbox"
+              checked={lockLocalLlm}
+              onChange={(e) => setLockLocalLlm(e.target.checked)}
+              className="mt-0.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
+            />
+            <div>
+              <div className="text-xs font-semibold text-white">
+                Lock All Bots to Local LLM (Disable Gemini)
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                Forces every bot and Telegram chat to use local <code className="text-slate-300">llama.cpp</code> only (auto-starts <code className="text-slate-300">llama-server</code> on demand; never routes or falls back to Gemini).
+              </div>
+            </div>
+          </label>
+        </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
           <div>

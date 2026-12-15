@@ -132,6 +132,7 @@ class TelegramGateway:
             app.add_handler(CommandHandler("use", self._cmd_use))
             app.add_handler(CommandHandler("newbot", self._cmd_newbot))
             app.add_handler(CommandHandler("model", self._cmd_model))
+            app.add_handler(CommandHandler("lock_local", self._cmd_lock_local))
             app.add_handler(CommandHandler("status", self._cmd_status))
             app.add_handler(CommandHandler("swarm", self._cmd_swarm))
             app.add_handler(CommandHandler("swarm_status", self._cmd_swarm_status))
@@ -289,6 +290,7 @@ class TelegramGateway:
             "• /use <bot_id> — Switch active bot in this chat\n"
             "• /newbot <name> | <role> — Create a new bot\n"
             "• /model <local|flash|pro|auto|fallback> — Switch active bot routing\n"
+            "• /lock_local <on|off> — Lock all bots strictly to local llama.cpp\n"
             "• /status — System RAM, llama-server & fleet status\n"
             "• /swarm <goal> — Launch multi-agent Coordinator + Workers\n"
             "• /swarm_status [run_id] — Inspect swarm runs\n"
@@ -384,6 +386,31 @@ class TelegramGateway:
         except Exception as exc:
             await msg.reply_text(f"Could not update @{bot_id}: {exc}")
 
+    async def _cmd_lock_local(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        args = context.args or []
+        if not args:
+            state = "ON" if self.cfg_mgr.config.lock_local_llm else "OFF"
+            await msg.reply_text(
+                f"🔒 Local-Only LLM Lock is currently: {state}\nUsage: /lock_local on  or  /lock_local off"
+            )
+            return
+        choice = args[0].strip().lower()
+        if choice in ("on", "true", "1", "yes"):
+            self.cfg_mgr.save_config({"lock_local_llm": True})
+            await msg.reply_text(
+                "🔒 Local-Only LLM Lock enabled. All bots & Telegram chats now run strictly on local llama.cpp (Gemini disabled)."
+            )
+        elif choice in ("off", "false", "0", "no"):
+            self.cfg_mgr.save_config({"lock_local_llm": False})
+            await msg.reply_text("🔓 Local-Only LLM Lock disabled. Bots follow their individual model_policy.")
+        else:
+            await msg.reply_text("Usage: /lock_local <on|off>")
+
     async def _cmd_status(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
             return
@@ -391,9 +418,11 @@ class TelegramGateway:
         runs = await self.swarm.list_runs(limit=5)
         running_swarms = sum(1 for r in runs if r["status"] == "running")
         gem = "configured" if self.cfg_mgr.get_secret("GEMINI_API_KEY") else "missing"
+        lock_state = "ON (Gemini disabled)" if self.cfg_mgr.config.lock_local_llm else "OFF"
         txt = (
             f"📊 Autobots Status\n"
             f"• Local llama-server: {'ONLINE' if st['healthy'] else 'OFFLINE'} (port {st['port']}, RAM {st['process_ram_mb']} MB)\n"
+            f"• Local-Only Lock: {lock_state}\n"
             f"• Mac RAM: {st['system_ram_used_pct']}% used ({st['system_ram_available_gb']} GB free / {st['system_ram_total_gb']} GB)\n"
             f"• Gemini API: {gem}\n"
             f"• Registered Bots: {len(self.bots.list_bots())}\n"

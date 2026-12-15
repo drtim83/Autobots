@@ -69,6 +69,17 @@ class AgentRunner:
                 mem_lines.append(f"- [{m.get('tags', '')}] {m['content']}")
             parts.append("\n".join(mem_lines))
 
+        enabled_tools = bot.get("enabled_tools") or []
+        if enabled_tools:
+            parts.append(
+                "## Tool Execution Policy\n"
+                "You are running directly on the owner's macOS computer with real local tools enabled: "
+                + ", ".join(enabled_tools)
+                + ". When the user asks to open a Mac app, type a prompt into an app, run a command, "
+                "search the web, or manage files/memory, ALWAYS invoke the appropriate tool directly "
+                "instead of claiming you cannot access their computer."
+            )
+
         if extra_context:
             parts.append(extra_context)
 

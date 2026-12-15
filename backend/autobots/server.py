@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -215,14 +216,31 @@ class AutobotsRuntime:
             self.scheduler,
         )
 
+        self._llama_warmup_task: asyncio.Task[Any] | None = None
+
     async def startup(self, start_background: bool = True) -> None:
         await self.db.connect()
         if start_background:
             self.scheduler.start()
             if self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN"):
                 await self.telegram.start()
+            if (
+                self.cfg_mgr.config.lock_local_llm
+                and self.llama_mgr.find_binary()
+                and self.cfg_mgr.config.default_local_model
+            ):
+                async def _warm_local() -> None:
+                    try:
+                        if not await self.llama_mgr.is_healthy():
+                            await self.llama_mgr.start()
+                    except Exception:
+                        pass
+
+                self._llama_warmup_task = asyncio.create_task(_warm_local())
 
     async def shutdown(self) -> None:
+        if self._llama_warmup_task and not self._llama_warmup_task.done():
+            self._llama_warmup_task.cancel()
         await self.telegram.stop()
         await self.scheduler.stop()
         await self.llama_mgr.stop()

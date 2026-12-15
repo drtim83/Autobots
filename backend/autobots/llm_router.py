@@ -33,20 +33,39 @@ class LLMResponse:
 
 
 def _extract_json_tool_calls(text: str, valid_tool_names: set[str]) -> tuple[str, list[ToolCallRequest]]:
-    """Fallback parser for small local GGUFs that emit JSON tool blocks in plain text."""
+    """Fallback parser for small local GGUFs that emit JSON or XML tool blocks in plain text."""
     calls: list[ToolCallRequest] = []
     cleaned = text
-    pattern = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
-    for match in pattern.finditer(text):
-        try:
-            obj = json.loads(match.group(1))
-            name = obj.get("tool") or obj.get("name")
-            args = obj.get("arguments") or obj.get("args") or {}
-            if isinstance(name, str) and name in valid_tool_names and isinstance(args, dict):
-                calls.append(ToolCallRequest(id=f"tc_{uuid.uuid4().hex[:8]}", name=name, arguments=args))
-                cleaned = cleaned.replace(match.group(0), "").strip()
-        except Exception:
-            continue
+    patterns = [
+        re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL),
+        re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL),
+    ]
+    for pattern in patterns:
+        for match in pattern.finditer(cleaned):
+            try:
+                obj = json.loads(match.group(1))
+                name = obj.get("tool") or obj.get("name")
+                args = obj.get("arguments") or obj.get("args") or {}
+                if isinstance(name, str) and name in valid_tool_names and isinstance(args, dict):
+                    calls.append(ToolCallRequest(id=f"tc_{uuid.uuid4().hex[:8]}", name=name, arguments=args))
+                    cleaned = cleaned.replace(match.group(0), "").strip()
+            except Exception:
+                continue
+
+    if not calls:
+        for raw_candidate in [cleaned.strip(), *[ln.strip() for ln in cleaned.splitlines() if ln.strip().startswith("{")]]:
+            if not (raw_candidate.startswith("{") and raw_candidate.endswith("}")):
+                continue
+            try:
+                obj = json.loads(raw_candidate)
+                name = obj.get("tool") or obj.get("name")
+                args = obj.get("arguments") or obj.get("args") or {}
+                if isinstance(name, str) and name in valid_tool_names and isinstance(args, dict):
+                    calls.append(ToolCallRequest(id=f"tc_{uuid.uuid4().hex[:8]}", name=name, arguments=args))
+                    cleaned = cleaned.replace(raw_candidate, "").strip()
+                    break
+            except Exception:
+                continue
     return cleaned, calls
 
 
@@ -69,6 +88,9 @@ class LLMRouter:
         gemini_tier: str = "flash",
     ) -> tuple[str, str]:
         """Decide (provider, model_label) from policy and request shape."""
+        if self.cfg_mgr.config.lock_local_llm:
+            return ("local", "local/llama.cpp")
+
         gemini_ready = bool(self.cfg_mgr.get_secret("GEMINI_API_KEY"))
         local_ready = await self.llama_mgr.is_healthy()
         gemini_model = (
@@ -129,13 +151,21 @@ class LLMRouter:
         )
         try:
             if provider == "local":
+                if not await self.llama_mgr.is_healthy():
+                    try:
+                        await self.llama_mgr.start()
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Local llama-server could not start automatically: {exc}. "
+                            "Select or download a local GGUF model in the Models page."
+                        ) from exc
                 return await self._call_local(messages, tools or [], temperature)
             return await self._call_gemini(
                 messages, tools or [], model_name, media_parts or [], temperature
             )
         except Exception:
-            # Automatic fallback if policy allows
-            if policy in ("auto", "fallback"):
+            # Automatic fallback if policy allows (never fall back to Gemini when locked to local)
+            if not self.cfg_mgr.config.lock_local_llm and policy in ("auto", "fallback"):
                 other = "gemini" if provider == "local" else "local"
                 if other == "gemini" and self.cfg_mgr.get_secret("GEMINI_API_KEY"):
                     fallback_model = self.cfg_mgr.config.default_gemini_flash

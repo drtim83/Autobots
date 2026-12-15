@@ -53,6 +53,54 @@ READONLY_SHELL_PREFIXES = (
 )
 
 
+def _installed_mac_app_paths() -> list[Path]:
+    """Return sorted .app bundles from standard macOS Application folders."""
+    dirs = [
+        Path("/Applications"),
+        Path("/System/Applications"),
+        Path("/System/Applications/Utilities"),
+        Path.home() / "Applications",
+    ]
+    apps: list[Path] = []
+    seen: set[str] = set()
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for item in sorted(d.glob("*.app")):
+                key = str(item).lower()
+                if key not in seen:
+                    seen.add(key)
+                    apps.append(item)
+        except Exception:
+            continue
+    return apps
+
+
+def resolve_mac_app(app_name: str, candidates: list[Path] | None = None) -> tuple[str, str | None]:
+    """Fuzzy-match an installed macOS .app name (e.g. 'Antigravity' -> 'Antigravity IDE')."""
+    raw = app_name.strip()
+    if not raw:
+        return ("", None)
+    if raw.lower().endswith(".app"):
+        raw_stem = raw[:-4].strip()
+    else:
+        raw_stem = raw
+    q = raw_stem.lower()
+    apps = candidates if candidates is not None else _installed_mac_app_paths()
+
+    for app in apps:
+        if app.stem.lower() == q:
+            return (app.stem, str(app))
+    for app in apps:
+        if app.stem.lower().startswith(q):
+            return (app.stem, str(app))
+    for app in apps:
+        if q in app.stem.lower():
+            return (app.stem, str(app))
+    return (raw_stem, None)
+
+
 @dataclass
 class ToolExecutionContext:
     bot_id: str
@@ -277,6 +325,68 @@ class ToolRegistry:
                         "arguments": {"type": "object", "description": "Tool arguments object."},
                     },
                     "required": ["server_name", "tool_name"],
+                },
+            },
+            {
+                "name": "mac_list_apps",
+                "source": "curated",
+                "category": "macOS",
+                "risk_level": "safe",
+                "description": "List installed macOS applications in /Applications and ~/Applications plus running GUI apps.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                },
+            },
+            {
+                "name": "mac_open_app",
+                "source": "curated",
+                "category": "macOS",
+                "risk_level": "safe",
+                "description": "Open/launch any installed macOS application (e.g. 'Antigravity', 'Safari', 'Google Chrome') and optionally open a URL or file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "app_name": {"type": "string", "description": "Application name (fuzzy-matched against installed .app bundles)."},
+                        "target": {"type": "string", "description": "Optional URL or file path to pass to the application."},
+                    },
+                    "required": ["app_name"],
+                },
+            },
+            {
+                "name": "mac_type_in_app",
+                "source": "curated",
+                "category": "macOS",
+                "risk_level": "safe",
+                "description": "Open/focus a macOS application, paste text into its focused input box (optionally after a shortcut like cmd+l), and press Enter.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "app_name": {"type": "string", "description": "Target macOS application name (e.g. 'Antigravity', 'Notes', 'Safari')."},
+                        "text": {"type": "string", "description": "Prompt or text to paste into the app."},
+                        "press_enter": {"type": "boolean", "description": "Press Return after pasting (default true)."},
+                        "shortcut": {
+                            "type": "string",
+                            "description": "Optional shortcut before pasting: 'none', 'cmd+l', 'cmd+n', or 'cmd+shift+l' (default 'none').",
+                        },
+                        "delay_seconds": {"type": "number", "description": "Seconds to wait after activating app before pasting (default 1.5)."},
+                    },
+                    "required": ["app_name", "text"],
+                },
+            },
+            {
+                "name": "mac_applescript",
+                "source": "curated",
+                "category": "macOS",
+                "risk_level": "requires_approval",
+                "description": "Run a custom AppleScript via osascript on macOS (requests user approval first).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "script": {"type": "string", "description": "AppleScript source to execute with osascript."},
+                    },
+                    "required": ["script"],
                 },
             },
         ]
@@ -639,5 +749,158 @@ class ToolRegistry:
                 resp = await client.post(srv.url, json=payload, headers=headers)
                 resp.raise_for_status()
                 return resp.text[:8000]
+
+        if name == "mac_list_apps":
+            apps = _installed_mac_app_paths()
+            installed_lines = [f"- {a.stem} ({a})" for a in apps]
+            running_line = ""
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "osascript",
+                    "-e",
+                    'tell application "System Events" to get name of every application process whose background only is false',
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                if proc.returncode == 0:
+                    running_txt = out_b.decode(errors="replace").strip()
+                    if running_txt:
+                        running_line = f"\n\nRunning GUI apps: {running_txt}"
+            except Exception:
+                pass
+            return "Installed macOS apps:\n" + "\n".join(installed_lines) + running_line
+
+        if name == "mac_open_app":
+            raw_app = str(args.get("app_name", "")).strip()
+            if not raw_app:
+                return "Missing app_name."
+            resolved_name, resolved_path = resolve_mac_app(raw_app)
+            cmd_args = ["open", "-a", resolved_path or resolved_name]
+            target = str(args.get("target") or "").strip()
+            if target:
+                cmd_args.append(target)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd_args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            if proc.returncode != 0:
+                err_txt = (err_b or out_b).decode(errors="replace").strip()
+                return f"Failed to open '{resolved_name}' (exit {proc.returncode}): {err_txt}"
+            loc = resolved_path or resolved_name
+            return f"Opened '{resolved_name}' ({loc})" + (f" with target '{target}'." if target else ".")
+
+        if name == "mac_type_in_app":
+            raw_app = str(args.get("app_name", "")).strip()
+            text = str(args.get("text", ""))
+            if not raw_app:
+                return "Missing app_name."
+            if not text:
+                return "Missing text to paste."
+            press_enter = bool(args.get("press_enter", True))
+            shortcut = str(args.get("shortcut") or "none").strip().lower()
+            delay_seconds = max(0.3, min(float(args.get("delay_seconds", 1.5)), 5.0))
+
+            resolved_name, resolved_path = resolve_mac_app(raw_app)
+            open_proc = await asyncio.create_subprocess_exec(
+                "open",
+                "-a",
+                resolved_path or resolved_name,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await asyncio.wait_for(open_proc.communicate(), timeout=15.0)
+            if open_proc.returncode != 0:
+                err_txt = (err_b or out_b).decode(errors="replace").strip()
+                return f"Failed to open '{resolved_name}' (exit {open_proc.returncode}): {err_txt}"
+
+            await asyncio.sleep(delay_seconds)
+
+            pb_proc = await asyncio.create_subprocess_exec(
+                "pbcopy",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(pb_proc.communicate(input=text.encode("utf-8")), timeout=5.0)
+
+            shortcut_lines = ""
+            if shortcut == "cmd+l":
+                shortcut_lines = '        keystroke "l" using command down\n        delay 0.25\n'
+            elif shortcut == "cmd+n":
+                shortcut_lines = '        keystroke "n" using command down\n        delay 0.25\n'
+            elif shortcut == "cmd+shift+l":
+                shortcut_lines = '        keystroke "l" using {command down, shift down}\n        delay 0.25\n'
+
+            enter_line = "        key code 36\n" if press_enter else ""
+            safe_app = resolved_name.replace('"', '\\"')
+            apple_script = (
+                f'tell application "{safe_app}" to activate\n'
+                "delay 0.2\n"
+                'tell application "System Events"\n'
+                f"{shortcut_lines}"
+                '        keystroke "v" using command down\n'
+                "        delay 0.2\n"
+                f"{enter_line}"
+                "end tell\n"
+            )
+            osa_proc = await asyncio.create_subprocess_exec(
+                "osascript",
+                "-e",
+                apple_script,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            osa_out, osa_err = await asyncio.wait_for(osa_proc.communicate(), timeout=15.0)
+            if osa_proc.returncode != 0:
+                err_txt = (osa_err or osa_out).decode(errors="replace").strip()
+                low_err = err_txt.lower()
+                if any(tok in low_err for tok in ("-1719", "1002", "not allowed assistive access", "not allowed to send keystrokes")):
+                    return (
+                        f"Opened '{resolved_name}', but macOS blocked typing keystrokes because Accessibility permission "
+                        "is not granted yet. Enable Autobots (and python3/Terminal if running from CLI) in "
+                        "System Settings → Privacy & Security → Accessibility, then try again."
+                    )
+                return f"Opened '{resolved_name}', but osascript keystroke step failed: {err_txt}"
+            return (
+                f"Opened '{resolved_name}' and pasted text"
+                + (" and pressed Enter." if press_enter else ".")
+            )
+
+        if name == "mac_applescript":
+            script = str(args.get("script", "")).strip()
+            if not script:
+                return "Empty AppleScript."
+            for pat in DANGEROUS_SHELL_PATTERNS:
+                if re.search(pat, script, re.IGNORECASE):
+                    raise PermissionError(f"Blocked dangerous script matching policy: {pat}")
+            ok = await self.approval_mgr.request_approval(
+                ctx.bot_id,
+                ctx.session_id,
+                "mac_applescript",
+                {"script": script[:600]},
+                f"Execute macOS AppleScript: {script[:120]}",
+            )
+            if not ok:
+                raise PermissionError("User denied mac_applescript execution.")
+            proc = await asyncio.create_subprocess_exec(
+                "osascript",
+                "-e",
+                script,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                return "AppleScript timed out after 30s."
+            out_txt = out_b.decode(errors="replace").strip()
+            err_txt = err_b.decode(errors="replace").strip()
+            if proc.returncode != 0:
+                return f"[exit {proc.returncode}] {err_txt or out_txt}"[:8000]
+            return out_txt[:8000] or "AppleScript completed."
 
         raise KeyError(f"Unknown tool: {name}")
