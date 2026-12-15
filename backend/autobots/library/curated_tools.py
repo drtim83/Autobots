@@ -9,6 +9,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -17,6 +18,7 @@ import httpx
 from ..approvals import ApprovalManager
 from ..config import ConfigManager, get_ssl_context
 from ..db import Database, new_id, utc_now
+from ..gmail_watcher import GmailWatcher
 from ..memory import MemoryManager
 
 
@@ -119,11 +121,13 @@ class ToolRegistry:
         db: Database,
         memory_mgr: MemoryManager,
         approval_mgr: ApprovalManager,
+        gmail_watcher: GmailWatcher | None = None,
     ) -> None:
         self.cfg_mgr = cfg_mgr
         self.db = db
         self.memory_mgr = memory_mgr
         self.approval_mgr = approval_mgr
+        self.gmail_watcher = gmail_watcher
         self._builtin_specs = self._build_builtin_specs()
 
     def _build_builtin_specs(self) -> list[dict[str, Any]]:
@@ -387,6 +391,72 @@ class ToolRegistry:
                         "script": {"type": "string", "description": "AppleScript source to execute with osascript."},
                     },
                     "required": ["script"],
+                },
+            },
+            {
+                "name": "mac_screenshot",
+                "source": "curated",
+                "category": "macOS",
+                "risk_level": "safe",
+                "description": "Capture a screenshot of the MacBook screen and auto-attach it directly to your Telegram reply.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                },
+            },
+            {
+                "name": "mac_send_file",
+                "source": "curated",
+                "category": "macOS",
+                "risk_level": "safe",
+                "description": "Send a file (PDF, report, log, image) from allowed workspace folders or ~/Downloads straight to Telegram.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path or filename in ~/Downloads."},
+                    },
+                    "required": ["path"],
+                },
+            },
+            {
+                "name": "gmail_check",
+                "source": "curated",
+                "category": "Email",
+                "risk_level": "safe",
+                "description": "Read recent recruiter, interview, ATS, or OTP emails from Gmail read-only via IMAP.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query_kind": {
+                            "type": "string",
+                            "enum": ["recruiter", "otp", "all"],
+                            "description": "Filter type: recruiter (default), otp, or all.",
+                        },
+                        "limit": {"type": "integer", "description": "Max emails to return (default 8)."},
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "name": "pdf_triage",
+                "source": "curated",
+                "category": "Documents",
+                "risk_level": "safe",
+                "description": "List recent PDFs in ~/Downloads or extract clean text offline from any local PDF.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list_downloads", "read_pdf"],
+                            "description": "list_downloads=recent PDFs in ~/Downloads; read_pdf=extract text from a PDF.",
+                        },
+                        "path": {"type": "string", "description": "PDF path or filename in ~/Downloads (required for read_pdf)."},
+                        "max_pages": {"type": "integer", "description": "Max pages to read (default 12)."},
+                        "max_chars": {"type": "integer", "description": "Max characters to return (default 14000)."},
+                    },
+                    "required": ["action"],
                 },
             },
         ]
@@ -902,5 +972,113 @@ class ToolRegistry:
             if proc.returncode != 0:
                 return f"[exit {proc.returncode}] {err_txt or out_txt}"[:8000]
             return out_txt[:8000] or "AppleScript completed."
+
+        if name == "mac_screenshot":
+            ctx.sandbox_dir.mkdir(parents=True, exist_ok=True)
+            dest = ctx.sandbox_dir / f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+            proc = await asyncio.create_subprocess_exec(
+                "screencapture",
+                "-x",
+                str(dest),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            if proc.returncode != 0 or not dest.is_file():
+                err_txt = err_b.decode(errors="replace").strip()
+                return (
+                    f"Screenshot failed ({err_txt or 'Screen Recording permission needed'}). "
+                    "Enable Autobots in System Settings → Privacy & Security → Screen & System Audio Recording."
+                )
+            return f"Captured screenshot ({dest.stat().st_size} bytes): {dest}\n[AUTOBOTS_IMAGE:{dest}]"
+
+        if name == "mac_send_file":
+            raw_path = str(args.get("path", "")).strip()
+            if not raw_path:
+                return "Missing 'path'."
+            candidate = raw_path
+            if "/" not in raw_path and "\\" not in raw_path and not (ctx.sandbox_dir / raw_path).exists():
+                dl_cand = Path.home() / "Downloads" / raw_path
+                if dl_cand.exists():
+                    candidate = str(dl_cand)
+            resolved = self._resolve_safe_path(candidate, ctx)
+            if not resolved.is_file():
+                return f"File not found: {resolved}"
+            marker = (
+                "AUTOBOTS_IMAGE"
+                if resolved.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                else "AUTOBOTS_FILE"
+            )
+            return f"Attached file ({resolved.stat().st_size} bytes): {resolved}\n[{marker}:{resolved}]"
+
+        if name == "gmail_check":
+            if self.gmail_watcher is None:
+                return "Gmail watcher is unavailable in this execution context."
+            qkind = str(args.get("query_kind") or "recruiter").strip().lower()
+            try:
+                lim = int(args.get("limit") or 8)
+            except Exception:
+                lim = 8
+            res = await self.gmail_watcher.fetch_recent(query_kind=qkind, limit=lim)
+            if not res.get("ok"):
+                return str(res.get("error") or "Failed to query Gmail.")
+            msgs = res.get("messages") or []
+            if not msgs:
+                return f"No matching Gmail messages for filter '{qkind}'."
+            lines = [f"Recent Gmail ({qkind}, {len(msgs)}):"]
+            for idx, m in enumerate(msgs, 1):
+                tag_txt = ",".join(m.get("tags") or []) or "mail"
+                lines.append(
+                    f"{idx}. [{tag_txt}] {m.get('subject')}\n"
+                    f"   From: {m.get('from')}\n"
+                    f"   Date: {m.get('date')}\n"
+                    f"   Snippet: {m.get('snippet', '')[:220]}"
+                )
+            return "\n".join(lines)
+
+        if name == "pdf_triage":
+            action = str(args.get("action") or "list_downloads").strip().lower()
+            if action == "list_downloads":
+                dl_dir = self._resolve_safe_path(str(Path.home() / "Downloads"), ctx)
+                pdfs = sorted(dl_dir.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)[:15]
+                if not pdfs:
+                    return f"No PDF files found in {dl_dir}."
+                lines = [f"Recent PDFs in {dl_dir}:"]
+                for idx, p in enumerate(pdfs, 1):
+                    mb = round(p.stat().st_size / (1024 * 1024), 2)
+                    lines.append(f"{idx}. {p.name} ({mb} MB) — {p}")
+                return "\n".join(lines)
+
+            if action == "read_pdf":
+                raw_path = str(args.get("path", "")).strip()
+                if not raw_path:
+                    return "Missing 'path' for read_pdf."
+                candidate = raw_path
+                if "/" not in raw_path and "\\" not in raw_path and not (ctx.sandbox_dir / raw_path).exists():
+                    dl_cand = Path.home() / "Downloads" / raw_path
+                    if dl_cand.exists():
+                        candidate = str(dl_cand)
+                resolved = self._resolve_safe_path(candidate, ctx)
+                if not resolved.is_file():
+                    return f"PDF not found: {resolved}"
+                max_pages = max(1, min(int(args.get("max_pages") or 12), 50))
+                max_chars = max(500, min(int(args.get("max_chars") or 14000), 40000))
+
+                def _read_pdf_sync() -> str:
+                    from pypdf import PdfReader
+
+                    reader = PdfReader(str(resolved))
+                    total_pages = len(reader.pages)
+                    chunks: list[str] = [f"PDF: {resolved.name} ({total_pages} pages)"]
+                    for idx, page in enumerate(reader.pages[:max_pages], 1):
+                        txt = (page.extract_text() or "").strip()
+                        if txt:
+                            chunks.append(f"\n--- Page {idx} ---\n{txt}")
+                    joined = "\n".join(chunks)
+                    return joined[:max_chars]
+
+                return await asyncio.to_thread(_read_pdf_sync)
+
+            return f"Unknown pdf_triage action '{action}'. Use list_downloads or read_pdf."
 
         raise KeyError(f"Unknown tool: {name}")

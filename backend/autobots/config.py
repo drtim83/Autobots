@@ -85,12 +85,17 @@ class AppConfig(BaseModel):
     extra_model_dirs: list[str] = Field(default_factory=list)
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     setup_completed: bool = False
+    keep_mac_awake: bool = False
+    gmail_address: str = ""
+    gmail_watcher_enabled: bool = False
+    gmail_poll_minutes: int = 15
+    whisper_model_path: str = ""
 
 
 class ConfigManager:
     """Loads and persists config.json and 0600 .env secrets safely."""
 
-    SECRET_KEYS = ("GEMINI_API_KEY", "TELEGRAM_BOT_TOKEN")
+    SECRET_KEYS = ("GEMINI_API_KEY", "TELEGRAM_BOT_TOKEN", "GMAIL_APP_PASSWORD")
 
     def __init__(self, home: Path | None = None) -> None:
         sanitize_ssl_env()

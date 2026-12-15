@@ -140,5 +140,28 @@ export const api = {
   updateSettings: (body: { config?: Record<string, unknown>; secrets?: Record<string, string>; restart_telegram?: boolean }) =>
     req('/api/settings', { method: 'PUT', body: JSON.stringify(body) }),
 
+  getServiceStatus: () =>
+    req<{
+      launch_agent: { installed: boolean; loaded: boolean; plist_path: string; label: string; warning?: string };
+      caffeinate: { running: boolean; pid: number | null; keep_mac_awake: boolean; error?: string };
+      voice: { whisper_found: boolean; ffmpeg_found: boolean; model_found: boolean; ready: boolean; model_path: string };
+      gmail: { address: string; watcher_enabled: boolean; poll_minutes: number; app_password_configured: boolean };
+    }>('/api/system/service'),
+  setLaunchAgent: (enabled: boolean) =>
+    req<{ installed: boolean; loaded: boolean; plist_path: string; label: string; warning?: string }>(
+      '/api/system/launch-agent',
+      { method: 'POST', body: JSON.stringify({ enabled }) },
+    ),
+  setCaffeinate: (enabled: boolean) =>
+    req<{ running: boolean; pid: number | null; keep_mac_awake: boolean; error?: string }>(
+      '/api/system/caffeinate',
+      { method: 'POST', body: JSON.stringify({ enabled }) },
+    ),
+  testGmail: (address?: string, app_password?: string) =>
+    req<{ ok: boolean; address?: string; inbox_count?: number; error?: string }>('/api/gmail/test', {
+      method: 'POST',
+      body: JSON.stringify({ address: address || '', app_password: app_password || '' }),
+    }),
+
   getDoc: (slug: string) => req<{ slug: string; title: string; content: string }>(`/api/docs/${slug}`),
 };

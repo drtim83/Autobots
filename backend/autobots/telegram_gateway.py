@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import secrets
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -20,11 +23,14 @@ from .agent_loop import AgentRunner
 from .approvals import ApprovalManager
 from .bot_registry import BotRegistry
 from .config import ConfigManager
+from .gmail_watcher import GmailWatcher
 from .library.curated_skills import CuratedSkillManager
 from .llama_manager import LlamaManager
+from .macos_service import MacServiceManager
 from .memory import MemoryManager
 from .scheduler import ProactiveScheduler
 from .swarm import SwarmOrchestrator
+from .voice_transcriber import VoiceTranscriber
 
 
 def _chunk_text(text: str, limit: int = 3900) -> list[str]:
@@ -58,6 +64,9 @@ class TelegramGateway:
         memory: MemoryManager,
         skills: CuratedSkillManager,
         scheduler: ProactiveScheduler,
+        mac_service: MacServiceManager | None = None,
+        gmail_watcher: GmailWatcher | None = None,
+        voice_transcriber: VoiceTranscriber | None = None,
     ) -> None:
         self.cfg_mgr = cfg_mgr
         self.bots = bots
@@ -68,6 +77,9 @@ class TelegramGateway:
         self.memory = memory
         self.skills = skills
         self.scheduler = scheduler
+        self.mac_service = mac_service
+        self.gmail_watcher = gmail_watcher
+        self.voice_transcriber = voice_transcriber
 
         self._app: Application | None = None
         self._active_bot_by_chat: dict[str, str] = {}
@@ -133,6 +145,9 @@ class TelegramGateway:
             app.add_handler(CommandHandler("newbot", self._cmd_newbot))
             app.add_handler(CommandHandler("model", self._cmd_model))
             app.add_handler(CommandHandler("lock_local", self._cmd_lock_local))
+            app.add_handler(CommandHandler("screenshot", self._cmd_screenshot))
+            app.add_handler(CommandHandler("awake", self._cmd_awake))
+            app.add_handler(CommandHandler("gmail", self._cmd_gmail))
             app.add_handler(CommandHandler("status", self._cmd_status))
             app.add_handler(CommandHandler("swarm", self._cmd_swarm))
             app.add_handler(CommandHandler("swarm_status", self._cmd_swarm_status))
@@ -291,6 +306,9 @@ class TelegramGateway:
             "• /newbot <name> | <role> — Create a new bot\n"
             "• /model <local|flash|pro|auto|fallback> — Switch active bot routing\n"
             "• /lock_local <on|off> — Lock all bots strictly to local llama.cpp\n"
+            "• /screenshot — Capture Mac screen & send image right here\n"
+            "• /awake <on|off> — Toggle Mac caffeinate keep-awake\n"
+            "• /gmail [recruiter|otp|all] — Check recent recruiter/ATS emails\n"
             "• /status — System RAM, llama-server & fleet status\n"
             "• /swarm <goal> — Launch multi-agent Coordinator + Workers\n"
             "• /swarm_status [run_id] — Inspect swarm runs\n"
@@ -419,10 +437,17 @@ class TelegramGateway:
         running_swarms = sum(1 for r in runs if r["status"] == "running")
         gem = "configured" if self.cfg_mgr.get_secret("GEMINI_API_KEY") else "missing"
         lock_state = "ON (Gemini disabled)" if self.cfg_mgr.config.lock_local_llm else "OFF"
+        svc = self.mac_service.status() if self.mac_service else {}
+        la_on = "ON" if (svc.get("launch_agent") or {}).get("loaded") else "OFF"
+        caf_on = "ON" if (svc.get("caffeinate") or {}).get("running") else "OFF"
+        wh_on = "READY" if (self.voice_transcriber and self.voice_transcriber.status().get("ready")) else "NOT READY"
+        gm_on = "ON" if self.cfg_mgr.config.gmail_watcher_enabled else "OFF"
         txt = (
             f"📊 Autobots Status\n"
             f"• Local llama-server: {'ONLINE' if st['healthy'] else 'OFFLINE'} (port {st['port']}, RAM {st['process_ram_mb']} MB)\n"
             f"• Local-Only Lock: {lock_state}\n"
+            f"• Start at Login (launchd): {la_on} | Keep Awake: {caf_on}\n"
+            f"• Offline Whisper Voice: {wh_on} | Gmail Watcher: {gm_on}\n"
             f"• Mac RAM: {st['system_ram_used_pct']}% used ({st['system_ram_available_gb']} GB free / {st['system_ram_total_gb']} GB)\n"
             f"• Gemini API: {gem}\n"
             f"• Registered Bots: {len(self.bots.list_bots())}\n"
@@ -430,6 +455,82 @@ class TelegramGateway:
         )
         if update.effective_message:
             await update.effective_message.reply_text(txt)
+
+    async def _cmd_screenshot(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        dest = self.cfg_mgr.home / "logs" / f"tg_shot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        proc = await asyncio.create_subprocess_exec(
+            "screencapture",
+            "-x",
+            str(dest),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        if proc.returncode != 0 or not dest.is_file():
+            err_txt = err_b.decode(errors="replace").strip()
+            await msg.reply_text(
+                f"Screenshot failed ({err_txt or 'Screen Recording permission needed'}). "
+                "Enable Autobots in System Settings → Privacy & Security → Screen & System Audio Recording."
+            )
+            return
+        with open(dest, "rb") as fh:
+            await msg.reply_photo(photo=fh, caption=f"🖥️ Mac Screenshot ({dest.name})")
+
+    async def _cmd_awake(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        if self.mac_service is None:
+            await msg.reply_text("MacServiceManager unavailable.")
+            return
+        args = context.args or []
+        if not args:
+            st = self.mac_service.get_caffeinate_status()
+            await msg.reply_text(
+                f"☕ Keep Mac Awake (caffeinate): {'ON' if st['running'] else 'OFF'}\nUsage: /awake on  or  /awake off"
+            )
+            return
+        choice = args[0].strip().lower()
+        if choice in ("on", "true", "1", "yes"):
+            st = self.mac_service.set_caffeinate(True)
+            await msg.reply_text(f"☕ Keep Mac Awake enabled (caffeinate PID {st.get('pid')}).")
+        elif choice in ("off", "false", "0", "no"):
+            self.mac_service.set_caffeinate(False)
+            await msg.reply_text("😴 Keep Mac Awake disabled.")
+        else:
+            await msg.reply_text("Usage: /awake <on|off>")
+
+    async def _cmd_gmail(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        if self.gmail_watcher is None:
+            await msg.reply_text("Gmail watcher unavailable.")
+            return
+        qkind = (context.args[0].strip().lower() if context.args else "recruiter")
+        res = await self.gmail_watcher.fetch_recent(query_kind=qkind, limit=6)
+        if not res.get("ok"):
+            await msg.reply_text(str(res.get("error") or "Gmail check failed."))
+            return
+        items = res.get("messages") or []
+        if not items:
+            await msg.reply_text(f"📭 No recent Gmail messages matching '{qkind}'.")
+            return
+        lines = [f"📩 Recent Gmail ({qkind}):"]
+        for i, m in enumerate(items, 1):
+            tags = ",".join(m.get("tags") or []) or "mail"
+            lines.append(f"{i}. [{tags}] {m['subject']}\n   {m['from']}\n   {m.get('snippet', '')[:160]}")
+        for chunk in _chunk_text("\n\n".join(lines)):
+            await msg.reply_text(chunk)
 
     async def _cmd_swarm(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
@@ -576,6 +677,7 @@ class TelegramGateway:
             return
 
         raw_text = msg.text or msg.caption or ""
+        voice_prefix = ""
         media_parts: list[dict[str, Any]] = []
 
         if msg.photo:
@@ -587,20 +689,47 @@ class TelegramGateway:
         elif msg.voice:
             f = await msg.voice.get_file()
             data = bytes(await f.download_as_bytearray())
-            media_parts.append({"data": data, "mime_type": "audio/ogg"})
+            if self.voice_transcriber and self.voice_transcriber.status().get("ready"):
+                try:
+                    transcript = await self.voice_transcriber.transcribe_bytes(data, ".ogg")
+                    if transcript:
+                        raw_text = f"{raw_text}\n{transcript}".strip() if raw_text else transcript
+                        voice_prefix = f"🎙️ Heard: {transcript}\n\n"
+                except Exception:
+                    transcript = ""
             if not raw_text:
+                media_parts.append({"data": data, "mime_type": "audio/ogg"})
                 raw_text = "Listen to this voice message and respond."
         elif msg.document:
             f = await msg.document.get_file()
             data = bytes(await f.download_as_bytearray())
             mime = msg.document.mime_type or "application/octet-stream"
-            if mime.startswith("text/") or (msg.document.file_name or "").endswith((".md", ".txt", ".json", ".py")):
+            fname = msg.document.file_name or "document"
+            if mime.startswith("text/") or fname.lower().endswith((".md", ".txt", ".json", ".py")):
                 snippet = data.decode("utf-8", errors="replace")[:12000]
-                raw_text = f"{raw_text}\n\n[Attached file: {msg.document.file_name}]\n{snippet}".strip()
+                raw_text = f"{raw_text}\n\n[Attached file: {fname}]\n{snippet}".strip()
+            elif mime == "application/pdf" or fname.lower().endswith(".pdf"):
+                def _extract_pdf() -> str:
+                    from pypdf import PdfReader
+
+                    reader = PdfReader(io.BytesIO(data))
+                    pages = [
+                        f"--- Page {i} ---\n{(p.extract_text() or '').strip()}"
+                        for i, p in enumerate(reader.pages[:12], 1)
+                    ]
+                    return "\n".join(pages)[:14000]
+
+                try:
+                    pdf_text = await asyncio.to_thread(_extract_pdf)
+                    raw_text = f"{raw_text}\n\n[Attached PDF: {fname}]\n{pdf_text}".strip()
+                except Exception:
+                    media_parts.append({"data": data, "mime_type": mime})
+                    if not raw_text:
+                        raw_text = f"Analyze attached PDF: {fname}"
             else:
                 media_parts.append({"data": data, "mime_type": mime})
                 if not raw_text:
-                    raw_text = f"Analyze attached file: {msg.document.file_name}"
+                    raw_text = f"Analyze attached file: {fname}"
 
         if not raw_text.strip():
             return
@@ -617,8 +746,17 @@ class TelegramGateway:
                 external_ref=f"{chat.id}:{getattr(msg, 'message_thread_id', '')}",
                 media_parts=media_parts or None,
             )
-            header = f"[{bot_id} · {res['model_used']}]\n"
+            header = f"[{bot_id} · {res['model_used']}]\n{voice_prefix}"
             for idx, chunk in enumerate(_chunk_text(header + res["text"])):
                 await msg.reply_text(chunk if idx == 0 else chunk)
+            for att in res.get("attachments") or []:
+                ap = Path(att["path"])
+                if not ap.is_file():
+                    continue
+                with open(ap, "rb") as fh:
+                    if att["kind"] == "photo":
+                        await msg.reply_photo(photo=fh, caption=ap.name)
+                    else:
+                        await msg.reply_document(document=fh, filename=ap.name)
         except Exception as exc:
             await msg.reply_text(f"Error from @{bot_id}: {exc}")

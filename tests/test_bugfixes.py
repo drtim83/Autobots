@@ -348,3 +348,102 @@ def test_mac_tools_registered_and_fuzzy_app_resolver(tmp_home: Path) -> None:
     assert resolve_mac_app("chrome", fake_apps) == ("Google Chrome", "/Applications/Google Chrome.app")
     assert resolve_mac_app("Safari.app", fake_apps) == ("Safari", "/Applications/Safari.app")
 
+
+def test_attachment_marker_extraction(tmp_path: Path) -> None:
+    from autobots.agent_loop import extract_attachments
+
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n")
+    doc = tmp_path / "report.pdf"
+    doc.write_bytes(b"%PDF-1.4")
+
+    raw = f"Done!\n[AUTOBOTS_IMAGE:{img}]\n[AUTOBOTS_FILE:{doc}]\n[AUTOBOTS_IMAGE:/nonexistent/x.png]"
+    cleaned, atts = extract_attachments(raw)
+    assert cleaned == "Done!"
+    assert atts == [
+        {"kind": "photo", "path": str(img)},
+        {"kind": "document", "path": str(doc)},
+    ]
+
+
+def test_mac_service_launch_agent_plist_generation(tmp_home: Path) -> None:
+    from autobots.macos_service import MacServiceManager
+
+    plist_target = tmp_home / "LaunchAgents" / "com.drtim83.autobots.plist"
+    cfg = ConfigManager(tmp_home)
+    mgr = MacServiceManager(cfg, plist_path=plist_target)
+    xml = mgr.build_launch_agent_plist()
+    assert "<string>com.drtim83.autobots</string>" in xml
+    assert "autobots.server:app" in xml
+    assert f"<string>{tmp_home}</string>" in xml
+    assert "<key>RunAtLoad</key>" in xml
+
+
+@pytest.mark.asyncio
+async def test_gmail_watcher_recruiter_classification_and_dedup(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from autobots.gmail_watcher import GmailWatcher, classify_email
+
+    assert "interview" in classify_email("hr@visa.com", "Interview Invitation", "Please share availability")
+    assert "ats" in classify_email("no-reply@ashbyhq.com", "Thank you for applying", "Application received")
+    assert "otp" in classify_email("verify@company.com", "Security Code", "Your 6-digit OTP is 123456")
+
+    cfg = ConfigManager(tmp_home)
+    cfg.save_config({"gmail_address": "tim@example.com"})
+    cfg.set_secrets({"GMAIL_APP_PASSWORD": "abcdefghijklmnop"})
+    gw = GmailWatcher(cfg)
+
+    fake_msgs = [
+        {"uid": "101", "from": "hr@visa.com", "subject": "Interview Schedule", "date": "2026-12-15", "snippet": "Hi", "tags": ["interview"]},
+        {"uid": "102", "from": "jobs@ashbyhq.com", "subject": "Application Received", "date": "2026-12-15", "snippet": "Thanks", "tags": ["ats"]},
+    ]
+
+    async def fake_fetch(**_kw):
+        return {"ok": True, "messages": fake_msgs}
+
+    monkeypatch.setattr(gw, "fetch_recent", fake_fetch)
+    first = await gw.poll_new_recruiter_alerts()
+    second = await gw.poll_new_recruiter_alerts()
+    assert [m["uid"] for m in first] == ["101", "102"]
+    assert second == []
+
+
+@pytest.mark.asyncio
+async def test_voice_transcriber_status_and_missing_binary(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from autobots.voice_transcriber import VoiceTranscriber
+
+    cfg = ConfigManager(tmp_home)
+    vt = VoiceTranscriber(cfg)
+    monkeypatch.setattr(vt, "find_whisper_bin", lambda: None)
+    st = vt.status()
+    assert st["whisper_found"] is False
+    assert st["ready"] is False
+    with pytest.raises(RuntimeError, match="not ready"):
+        await vt.transcribe_bytes(b"OggS")
+
+
+@pytest.mark.asyncio
+async def test_pdf_triage_lists_and_reads_pdf(tmp_home: Path) -> None:
+    from pypdf import PdfWriter
+    from autobots.approvals import ApprovalManager
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.llm_router import LLMRouter
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    sb = tmp_home / "sb"
+    sb.mkdir(parents=True)
+    pdf_file = sb / "sample.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    with open(pdf_file, "wb") as fh:
+        writer.write(fh)
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "pdf.db")
+    reg = ToolRegistry(cfg, db, MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))), ApprovalManager(db, WSHub()))
+    ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=sb)
+    out = await reg._dispatch("pdf_triage", {"action": "read_pdf", "path": str(pdf_file)}, ctx)
+    assert "PDF: sample.pdf (1 pages)" in out
+
+

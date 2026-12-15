@@ -95,7 +95,7 @@ final class BackendManager: ObservableObject {
         guard FileManager.default.isExecutableFile(atPath: pythonPath) else { return false }
         let check = Process()
         check.executableURL = URL(fileURLWithPath: pythonPath)
-        check.arguments = ["-c", "import fastapi, uvicorn, telegram, google.genai, autobots"]
+        check.arguments = ["-c", "import fastapi, uvicorn, telegram, google.genai, pypdf, autobots"]
         check.environment = env
         do {
             try check.run()

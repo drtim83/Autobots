@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,27 @@ from .library.curated_tools import ToolExecutionContext, ToolRegistry
 from .llm_router import LLMRouter
 from .memory import MemoryManager
 from .ws_hub import WSHub
+
+
+_ATTACHMENT_RE = re.compile(r"\[(AUTOBOTS_IMAGE|AUTOBOTS_FILE):([^\]]+)\]")
+
+
+def extract_attachments(text: str) -> tuple[str, list[dict[str, str]]]:
+    """Parse and strip [AUTOBOTS_IMAGE:path] / [AUTOBOTS_FILE:path] markers."""
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _repl(match: re.Match[str]) -> str:
+        tag = match.group(1)
+        raw_path = match.group(2).strip()
+        p = Path(raw_path).expanduser()
+        if p.is_file() and str(p) not in seen:
+            seen.add(str(p))
+            found.append({"kind": "photo" if tag == "AUTOBOTS_IMAGE" else "document", "path": str(p)})
+        return ""
+
+    cleaned = _ATTACHMENT_RE.sub(_repl, text or "").strip()
+    return cleaned, found
 
 
 class AgentRunner:
@@ -153,6 +175,8 @@ class AgentRunner:
         )
 
         tool_trace: list[dict[str, Any]] = []
+        attachments: list[dict[str, str]] = []
+        seen_attach: set[str] = set()
         final_text = ""
         model_used = ""
         provider_used = ""
@@ -196,6 +220,11 @@ class AgentRunner:
                     },
                 )
                 status, out = await self.tools.execute(tc.name, tc.arguments, ctx)
+                _, tool_att = extract_attachments(out)
+                for att in tool_att:
+                    if att["path"] not in seen_attach:
+                        seen_attach.add(att["path"])
+                        attachments.append(att)
                 trace_entry = {
                     "tool": tc.name,
                     "arguments": tc.arguments,
@@ -221,6 +250,13 @@ class AgentRunner:
                 + json.dumps(tool_trace[-3:], indent=2)
             )
 
+        cleaned_text, inline_att = extract_attachments(final_text)
+        for att in inline_att:
+            if att["path"] not in seen_attach:
+                seen_attach.add(att["path"])
+                attachments.append(att)
+        final_text = cleaned_text or final_text
+
         saved = await self.db.add_message(
             sid,
             bot_id,
@@ -243,4 +279,5 @@ class AgentRunner:
             "model_used": model_used,
             "provider": provider_used,
             "tool_calls": tool_trace,
+            "attachments": attachments,
         }

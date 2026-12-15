@@ -20,15 +20,18 @@ from .bot_registry import BotRegistry
 from .config import ConfigManager, get_autobots_home, get_repo_root
 from .custom_studio import CustomStudioManager, generate_tool_code
 from .db import Database
+from .gmail_watcher import GmailWatcher
 from .library.curated_skills import CuratedSkillManager
 from .library.curated_tools import ToolRegistry
 from .llama_manager import LlamaManager
 from .llm_router import LLMRouter
+from .macos_service import MacServiceManager
 from .memory import MemoryManager
 from .prerequisites import PrerequisiteManager
 from .scheduler import ProactiveScheduler
 from .swarm import SwarmOrchestrator
 from .telegram_gateway import TelegramGateway
+from .voice_transcriber import VoiceTranscriber
 from .ws_hub import WSHub
 
 
@@ -91,6 +94,15 @@ class LlamaDeleteReq(BaseModel):
 
 class HfInspectReq(BaseModel):
     query: str
+
+
+class ServiceToggleReq(BaseModel):
+    enabled: bool
+
+
+class GmailTestReq(BaseModel):
+    address: str = ""
+    app_password: str = ""
 
 
 class HfDownloadReq(BaseModel):
@@ -186,7 +198,16 @@ class AutobotsRuntime:
         self.approvals = ApprovalManager(self.db, self.ws_hub)
         self.bots = BotRegistry(self.cfg_mgr)
         self.skills = CuratedSkillManager(self.cfg_mgr)
-        self.tools = ToolRegistry(self.cfg_mgr, self.db, self.memory, self.approvals)
+        self.mac_service = MacServiceManager(self.cfg_mgr)
+        self.gmail_watcher = GmailWatcher(self.cfg_mgr)
+        self.voice_transcriber = VoiceTranscriber(self.cfg_mgr)
+        self.tools = ToolRegistry(
+            self.cfg_mgr,
+            self.db,
+            self.memory,
+            self.approvals,
+            gmail_watcher=self.gmail_watcher,
+        )
         self.studio = CustomStudioManager(self.cfg_mgr, self.skills, self.router)
         self.runner = AgentRunner(
             self.cfg_mgr,
@@ -202,7 +223,13 @@ class AutobotsRuntime:
             self.db, self.bots, self.runner, self.router, self.ws_hub
         )
         self.scheduler = ProactiveScheduler(
-            self.db, self.bots, self.runner, self.llama_mgr, self.ws_hub
+            self.db,
+            self.bots,
+            self.runner,
+            self.llama_mgr,
+            self.ws_hub,
+            cfg_mgr=self.cfg_mgr,
+            gmail_watcher=self.gmail_watcher,
         )
         self.telegram = TelegramGateway(
             self.cfg_mgr,
@@ -214,6 +241,9 @@ class AutobotsRuntime:
             self.memory,
             self.skills,
             self.scheduler,
+            mac_service=self.mac_service,
+            gmail_watcher=self.gmail_watcher,
+            voice_transcriber=self.voice_transcriber,
         )
 
         self._llama_warmup_task: asyncio.Task[Any] | None = None
@@ -222,6 +252,8 @@ class AutobotsRuntime:
         await self.db.connect()
         if start_background:
             self.scheduler.start()
+            if self.cfg_mgr.config.keep_mac_awake:
+                self.mac_service.set_caffeinate(True)
             if self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN"):
                 await self.telegram.start()
             if (
@@ -241,6 +273,7 @@ class AutobotsRuntime:
     async def shutdown(self) -> None:
         if self._llama_warmup_task and not self._llama_warmup_task.done():
             self._llama_warmup_task.cancel()
+        self.mac_service.shutdown()
         await self.telegram.stop()
         await self.scheduler.stop()
         await self.llama_mgr.stop()
@@ -692,6 +725,34 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         if req.restart_telegram or "TELEGRAM_BOT_TOKEN" in req.secrets:
             await rt.telegram.start()
         return await get_settings()
+
+    @app.get("/api/system/service")
+    async def get_system_service() -> dict[str, Any]:
+        return {
+            **rt.mac_service.status(),
+            "voice": rt.voice_transcriber.status(),
+            "gmail": {
+                "address": rt.cfg_mgr.config.gmail_address,
+                "watcher_enabled": rt.cfg_mgr.config.gmail_watcher_enabled,
+                "poll_minutes": rt.cfg_mgr.config.gmail_poll_minutes,
+                "app_password_configured": bool(rt.cfg_mgr.get_secret("GMAIL_APP_PASSWORD")),
+            },
+        }
+
+    @app.post("/api/system/launch-agent")
+    async def toggle_launch_agent(req: ServiceToggleReq) -> dict[str, Any]:
+        return rt.mac_service.set_launch_agent(req.enabled)
+
+    @app.post("/api/system/caffeinate")
+    async def toggle_caffeinate(req: ServiceToggleReq) -> dict[str, Any]:
+        return rt.mac_service.set_caffeinate(req.enabled)
+
+    @app.post("/api/gmail/test")
+    async def test_gmail(req: GmailTestReq) -> dict[str, Any]:
+        return await rt.gmail_watcher.test_connection(
+            address=req.address or None,
+            app_password=req.app_password or None,
+        )
 
     @app.get("/api/docs/{slug}")
     async def get_doc(slug: str) -> dict[str, Any]:

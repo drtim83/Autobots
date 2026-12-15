@@ -10,13 +10,15 @@ from croniter import croniter
 
 from .agent_loop import AgentRunner
 from .bot_registry import BotRegistry
+from .config import ConfigManager
 from .db import Database, new_id, utc_now
+from .gmail_watcher import GmailWatcher
 from .llama_manager import LlamaManager
 from .ws_hub import WSHub
 
 
 class ProactiveScheduler:
-    """Runs periodic local-LLM heartbeats and scheduled cron jobs."""
+    """Runs periodic local-LLM heartbeats, scheduled cron jobs, and Gmail alerts."""
 
     def __init__(
         self,
@@ -25,14 +27,19 @@ class ProactiveScheduler:
         runner: AgentRunner,
         llama_mgr: LlamaManager,
         ws_hub: WSHub,
+        cfg_mgr: ConfigManager | None = None,
+        gmail_watcher: GmailWatcher | None = None,
     ) -> None:
         self.db = db
         self.bots = bots
         self.runner = runner
         self.llama_mgr = llama_mgr
         self.ws_hub = ws_hub
+        self.cfg_mgr = cfg_mgr
+        self.gmail_watcher = gmail_watcher
         self._task: asyncio.Task[Any] | None = None
         self._last_heartbeat: dict[str, datetime] = {}
+        self._last_gmail_poll: datetime | None = None
         self._notify_cb: Callable[[str, str], Awaitable[None]] | None = None
 
     def set_notifier(self, fn: Callable[[str, str], Awaitable[None]] | None) -> None:
@@ -56,11 +63,39 @@ class ProactiveScheduler:
             try:
                 await self._tick_cron()
                 await self._tick_heartbeats()
+                await self._tick_gmail_watcher()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 pass
             await asyncio.sleep(30)
+
+    async def _tick_gmail_watcher(self) -> None:
+        if self.cfg_mgr is None or self.gmail_watcher is None:
+            return
+        cfg = self.cfg_mgr.config
+        if not cfg.gmail_watcher_enabled:
+            return
+        now = datetime.now(timezone.utc)
+        mins = max(2, int(cfg.gmail_poll_minutes or 15))
+        if self._last_gmail_poll and (now - self._last_gmail_poll).total_seconds() < mins * 60:
+            return
+        self._last_gmail_poll = now
+        try:
+            alerts = await self.gmail_watcher.poll_new_recruiter_alerts()
+        except Exception:
+            return
+        for item in alerts[:5]:
+            tags = ",".join(item.get("tags") or []) or "recruiter"
+            msg = (
+                f"📩 *New Gmail Alert [{tags}]*\n"
+                f"From: {item.get('from')}\n"
+                f"Subject: {item.get('subject')}\n"
+                f"{item.get('snippet', '')[:260]}"
+            )
+            await self.ws_hub.broadcast("gmail_alert", item)
+            if self._notify_cb:
+                await self._notify_cb("bumblebee", msg)
 
     async def _tick_heartbeats(self) -> None:
         now = datetime.now(timezone.utc)

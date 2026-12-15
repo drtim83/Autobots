@@ -28,6 +28,16 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
   const [geminiFlash, setGeminiFlash] = useState('gemini-3.5-flash-lite');
   const [geminiPro, setGeminiPro] = useState('gemini-3.5-flash-lite');
   const [lockLocalLlm, setLockLocalLlm] = useState(false);
+  const [gmailAddress, setGmailAddress] = useState('');
+  const [gmailAppPassword, setGmailAppPassword] = useState('');
+  const [showGmailPwd, setShowGmailPwd] = useState(false);
+  const [gmailWatcherEnabled, setGmailWatcherEnabled] = useState(false);
+  const [gmailPollMinutes, setGmailPollMinutes] = useState(15);
+  const [serviceInfo, setServiceInfo] = useState<{
+    launch_agent: { installed: boolean; loaded: boolean; warning?: string };
+    caffeinate: { running: boolean; pid: number | null; keep_mac_awake: boolean };
+    voice: { whisper_found: boolean; ffmpeg_found: boolean; model_found: boolean; ready: boolean };
+  } | null>(null);
   const [availableGeminiModels, setAvailableGeminiModels] = useState<string[]>([
     'gemini-3.5-flash-lite',
     'gemini-3.6-flash',
@@ -37,7 +47,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
   ]);
 
   const load = async () => {
-    const s = await api.getSettings();
+    const [s, svc] = await Promise.all([api.getSettings(), api.getServiceStatus().catch(() => null)]);
     const cfg = s.config as Record<string, unknown>;
     setAllowedIds(((cfg.telegram_allowed_user_ids as number[]) || []).join(', '));
     setRoots(((cfg.allowed_workspace_roots as string[]) || []).join('\n'));
@@ -45,8 +55,12 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
     setGeminiFlash(String(cfg.default_gemini_flash || 'gemini-3.5-flash-lite'));
     setGeminiPro(String(cfg.default_gemini_pro || 'gemini-3.5-flash-lite'));
     setLockLocalLlm(Boolean(cfg.lock_local_llm));
+    setGmailAddress(String(cfg.gmail_address || ''));
+    setGmailWatcherEnabled(Boolean(cfg.gmail_watcher_enabled));
+    setGmailPollMinutes(Number(cfg.gmail_poll_minutes || 15));
     setMasked(s.secrets);
     setTgState(s.telegram);
+    if (svc) setServiceInfo(svc);
   };
 
   useEffect(() => {
@@ -60,6 +74,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
       const secrets: Record<string, string> = {};
       if (geminiKey.trim()) secrets.GEMINI_API_KEY = geminiKey.trim();
       if (tgToken.trim()) secrets.TELEGRAM_BOT_TOKEN = tgToken.trim();
+      if (gmailAppPassword.trim()) secrets.GMAIL_APP_PASSWORD = gmailAppPassword.trim();
 
       const ids = allowedIds
         .split(',')
@@ -79,6 +94,9 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
           default_gemini_flash: geminiFlash.trim() || 'gemini-3.5-flash-lite',
           default_gemini_pro: geminiPro.trim() || 'gemini-3.5-flash-lite',
           lock_local_llm: lockLocalLlm,
+          gmail_address: gmailAddress.trim(),
+          gmail_watcher_enabled: gmailWatcherEnabled,
+          gmail_poll_minutes: Math.max(2, Number(gmailPollMinutes) || 15),
         },
         restart_telegram:
           Boolean(tgToken.trim()) ||
@@ -86,6 +104,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
       });
       setGeminiKey('');
       setTgToken('');
+      setGmailAppPassword('');
       setNotice('Settings saved cleanly.');
       await load();
       onRefreshGlobal();
@@ -130,6 +149,44 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
       setTestResult(res.ok ? `Telegram OK: @${res.username}` : `Telegram failed: ${res.error}`);
     } catch (err) {
       setTestResult(`Telegram error: ${err}`);
+    }
+  };
+
+  const handleToggleLaunchAgent = async () => {
+    try {
+      const next = !serviceInfo?.launch_agent.installed;
+      const st = await api.setLaunchAgent(next);
+      setNotice(
+        next
+          ? `Start at Login enabled (${st.loaded ? 'loaded via launchctl' : 'plist written'}).`
+          : 'Start at Login disabled.',
+      );
+      await load();
+    } catch (err) {
+      setError(`LaunchAgent toggle failed: ${err}`);
+    }
+  };
+
+  const handleToggleCaffeinate = async () => {
+    try {
+      const next = !serviceInfo?.caffeinate.running;
+      const st = await api.setCaffeinate(next);
+      setNotice(next ? `Keep Mac Awake ON (caffeinate PID ${st.pid}).` : 'Keep Mac Awake OFF.');
+      await load();
+    } catch (err) {
+      setError(`Keep Mac Awake failed: ${err}`);
+    }
+  };
+
+  const handleTestGmail = async () => {
+    setTestResult('Testing Gmail IMAP...');
+    try {
+      const res = await api.testGmail(gmailAddress.trim(), gmailAppPassword.trim());
+      setTestResult(
+        res.ok ? `Gmail OK (${res.address}): ${res.inbox_count} inbox messages` : `Gmail failed: ${res.error}`,
+      );
+    } catch (err) {
+      setTestResult(`Gmail error: ${err}`);
     }
   };
 
@@ -289,6 +346,130 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
             onChange={(e) => setRoots(e.target.value)}
             className="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 p-2.5 text-xs font-mono text-white"
           />
+        </div>
+      </div>
+
+      {/* macOS Background Service & Offline Voice */}
+      <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-5 space-y-4">
+        <div className="text-sm font-semibold text-white">macOS Background Service &amp; Offline Voice</div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="flex items-center justify-between rounded-lg bg-slate-950/70 border border-slate-800 p-3">
+            <div>
+              <div className="text-xs font-semibold text-white">Start at Login (launchd)</div>
+              <div className="text-[11px] text-slate-400">
+                Keep Telegram bots running headlessly whenever your Mac boots.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleLaunchAgent}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                serviceInfo?.launch_agent.installed
+                  ? 'bg-emerald-600/30 text-emerald-200 border border-emerald-500/40'
+                  : 'bg-slate-800 text-slate-300'
+              }`}
+            >
+              {serviceInfo?.launch_agent.installed ? 'ON' : 'OFF'}
+            </button>
+          </div>
+          <div className="flex items-center justify-between rounded-lg bg-slate-950/70 border border-slate-800 p-3">
+            <div>
+              <div className="text-xs font-semibold text-white">Keep Mac Awake (caffeinate)</div>
+              <div className="text-[11px] text-slate-400">
+                Prevent idle sleep on AC power so Samsung Telegram stays reachable.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleCaffeinate}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                serviceInfo?.caffeinate.running
+                  ? 'bg-emerald-600/30 text-emerald-200 border border-emerald-500/40'
+                  : 'bg-slate-800 text-slate-300'
+              }`}
+            >
+              {serviceInfo?.caffeinate.running ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+        <div className="text-xs text-slate-400">
+          Offline Whisper Voice STT:{' '}
+          <span className={serviceInfo?.voice.ready ? 'text-emerald-400 font-semibold' : 'text-amber-400'}>
+            {serviceInfo?.voice.ready
+              ? 'Ready (whisper-cli + ffmpeg + ggml-base.bin)'
+              : 'Waiting for whisper-cli / ffmpeg / ggml-base.bin'}
+          </span>
+        </div>
+      </div>
+
+      {/* Proactive Gmail Recruiter / Interview Watcher */}
+      <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-5 space-y-4">
+        <div>
+          <div className="text-sm font-semibold text-white">Proactive Gmail Recruiter / Interview Watcher</div>
+          <div className="text-xs text-slate-400 mt-0.5">
+            Read-only IMAP watcher that pings Telegram on interview invites, ATS updates, or 6-digit OTPs. Create a 16-char Google App Password at{' '}
+            <code className="text-slate-300">myaccount.google.com/apppasswords</code>.
+          </div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="text-xs text-slate-400">Gmail Address</label>
+            <input
+              value={gmailAddress}
+              onChange={(e) => setGmailAddress(e.target.value)}
+              placeholder="you@gmail.com"
+              className="mt-1 w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+            />
+          </div>
+          <div>
+            <label className="text-xs text-slate-400">
+              GMAIL_APP_PASSWORD ({masked.GMAIL_APP_PASSWORD?.configured ? masked.GMAIL_APP_PASSWORD.preview : 'not set'})
+            </label>
+            <div className="mt-1 flex gap-1.5">
+              <input
+                type={showGmailPwd ? 'text' : 'password'}
+                value={gmailAppPassword}
+                onChange={(e) => setGmailAppPassword(e.target.value)}
+                placeholder="16-char Google App Password"
+                className="flex-1 rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+              />
+              <button
+                type="button"
+                onClick={() => setShowGmailPwd((v) => !v)}
+                className="px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              >
+                {showGmailPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={handleTestGmail}
+                className="px-2.5 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/50 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200"
+              >
+                Test Gmail
+              </button>
+            </div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-6">
+          <label className="flex items-center gap-2 text-xs text-slate-200">
+            <input
+              type="checkbox"
+              checked={gmailWatcherEnabled}
+              onChange={(e) => setGmailWatcherEnabled(e.target.checked)}
+            />
+            Enable Background Recruiter / Interview Alerts
+          </label>
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <span>Poll Every (min):</span>
+            <input
+              type="number"
+              min={2}
+              max={120}
+              value={gmailPollMinutes}
+              onChange={(e) => setGmailPollMinutes(Number(e.target.value) || 15)}
+              className="w-20 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-xs text-white"
+            />
+          </div>
         </div>
       </div>
 
