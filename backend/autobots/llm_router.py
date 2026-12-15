@@ -268,7 +268,7 @@ class LLMRouter:
             "temperature": temperature,
             "max_tokens": effective_max_tokens,
         }
-        if disable_thinking:
+        if disable_thinking or (not cfg.local_thinking_enabled):
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         if tools:
             payload["tools"] = [

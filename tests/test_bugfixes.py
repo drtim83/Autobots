@@ -496,6 +496,18 @@ async def test_local_llm_coalesces_multiple_system_messages_and_sets_max_tokens(
     assert "Compressed context summary." in sys_msgs[0]["content"]
     assert sent["max_tokens"] == 1024
 
+    # Fast Mode (default local_thinking_enabled=False) sends enable_thinking=False
+    assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # Explicit deep reasoning toggle (local_thinking_enabled=True) omits enable_thinking=False
+    cfg.save_config({"local_thinking_enabled": True})
+    await router._call_local(
+        messages=[{"role": "user", "content": "Deep check"}],
+        tools=[],
+        temperature=0.2,
+    )
+    assert "chat_template_kwargs" not in captured_payloads[1]
+
     await router._call_local(
         messages=[{"role": "user", "content": "Hi"}],
         tools=[],
@@ -503,8 +515,8 @@ async def test_local_llm_coalesces_multiple_system_messages_and_sets_max_tokens(
         max_tokens=256,
         disable_thinking=True,
     )
-    assert captured_payloads[1]["max_tokens"] == 256
-    assert captured_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured_payloads[2]["max_tokens"] == 256
+    assert captured_payloads[2]["chat_template_kwargs"] == {"enable_thinking": False}
 
     # Oversized history must be trimmed to stay within llama_ctx_size budget
     cfg.save_config({"llama_ctx_size": 2048})
@@ -518,7 +530,7 @@ async def test_local_llm_coalesces_multiple_system_messages_and_sets_max_tokens(
         tools=[],
         temperature=0.2,
     )
-    trimmed_msgs = captured_payloads[2]["messages"]
+    trimmed_msgs = captured_payloads[3]["messages"]
     assert trimmed_msgs[0]["role"] == "system"
     assert trimmed_msgs[-1]["content"] == "LATEST_QUESTION"
     assert len(trimmed_msgs) == 2

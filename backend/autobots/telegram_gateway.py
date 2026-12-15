@@ -145,6 +145,7 @@ class TelegramGateway:
             app.add_handler(CommandHandler("newbot", self._cmd_newbot))
             app.add_handler(CommandHandler("model", self._cmd_model))
             app.add_handler(CommandHandler("lock_local", self._cmd_lock_local))
+            app.add_handler(CommandHandler("think", self._cmd_think))
             app.add_handler(CommandHandler("screenshot", self._cmd_screenshot))
             app.add_handler(CommandHandler("awake", self._cmd_awake))
             app.add_handler(CommandHandler("gmail", self._cmd_gmail))
@@ -306,6 +307,7 @@ class TelegramGateway:
             "• /newbot <name> | <role> — Create a new bot\n"
             "• /model <local|flash|pro|auto|fallback> — Switch active bot routing\n"
             "• /lock_local <on|off> — Lock all bots strictly to local llama.cpp\n"
+            "• /think <on|off> — Toggle local LLM <think> reasoning (OFF = 1-3s Fast Mode)\n"
             "• /screenshot — Capture Mac screen & send image right here\n"
             "• /awake <on|off> — Toggle Mac caffeinate keep-awake\n"
             "• /gmail [recruiter|otp|all] — Check recent recruiter/ATS emails\n"
@@ -429,6 +431,33 @@ class TelegramGateway:
         else:
             await msg.reply_text("Usage: /lock_local <on|off>")
 
+    async def _cmd_think(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        args = context.args or []
+        if not args:
+            state = "ON (Deep Reasoning)" if self.cfg_mgr.config.local_thinking_enabled else "OFF (Fast Mode)"
+            await msg.reply_text(
+                f"🧠 Local Thinking Mode is currently: {state}\nUsage: /think on  or  /think off"
+            )
+            return
+        choice = args[0].strip().lower()
+        if choice in ("on", "true", "1", "yes"):
+            self.cfg_mgr.save_config({"local_thinking_enabled": True})
+            await msg.reply_text(
+                "🧠 Local Thinking Mode ON — deep <think> reasoning enabled for coding & analysis."
+            )
+        elif choice in ("off", "false", "0", "no"):
+            self.cfg_mgr.save_config({"local_thinking_enabled": False})
+            await msg.reply_text(
+                "⚡ Local Thinking Mode OFF (Fast Mode) — rapid replies for daily Mac & Telegram commands."
+            )
+        else:
+            await msg.reply_text("Usage: /think <on|off>")
+
     async def _cmd_status(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
             return
@@ -437,6 +466,7 @@ class TelegramGateway:
         running_swarms = sum(1 for r in runs if r["status"] == "running")
         gem = "configured" if self.cfg_mgr.get_secret("GEMINI_API_KEY") else "missing"
         lock_state = "ON (Gemini disabled)" if self.cfg_mgr.config.lock_local_llm else "OFF"
+        think_state = "ON (Deep)" if self.cfg_mgr.config.local_thinking_enabled else "OFF (Fast)"
         svc = self.mac_service.status() if self.mac_service else {}
         la_on = "ON" if (svc.get("launch_agent") or {}).get("loaded") else "OFF"
         caf_on = "ON" if (svc.get("caffeinate") or {}).get("running") else "OFF"
@@ -445,7 +475,7 @@ class TelegramGateway:
         txt = (
             f"📊 Autobots Status\n"
             f"• Local llama-server: {'ONLINE' if st['healthy'] else 'OFFLINE'} (port {st['port']}, RAM {st['process_ram_mb']} MB)\n"
-            f"• Local-Only Lock: {lock_state}\n"
+            f"• Local-Only Lock: {lock_state} | Thinking Mode: {think_state}\n"
             f"• Start at Login (launchd): {la_on} | Keep Awake: {caf_on}\n"
             f"• Offline Whisper Voice: {wh_on} | Gmail Watcher: {gm_on}\n"
             f"• Mac RAM: {st['system_ram_used_pct']}% used ({st['system_ram_available_gb']} GB free / {st['system_ram_total_gb']} GB)\n"

@@ -28,6 +28,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
   const [geminiFlash, setGeminiFlash] = useState('gemini-3.5-flash-lite');
   const [geminiPro, setGeminiPro] = useState('gemini-3.5-flash-lite');
   const [lockLocalLlm, setLockLocalLlm] = useState(false);
+  const [localThinkingEnabled, setLocalThinkingEnabled] = useState(false);
   const [gmailAddress, setGmailAddress] = useState('');
   const [gmailAppPassword, setGmailAppPassword] = useState('');
   const [showGmailPwd, setShowGmailPwd] = useState(false);
@@ -55,6 +56,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
     setGeminiFlash(String(cfg.default_gemini_flash || 'gemini-3.5-flash-lite'));
     setGeminiPro(String(cfg.default_gemini_pro || 'gemini-3.5-flash-lite'));
     setLockLocalLlm(Boolean(cfg.lock_local_llm));
+    setLocalThinkingEnabled(Boolean(cfg.local_thinking_enabled));
     setGmailAddress(String(cfg.gmail_address || ''));
     setGmailWatcherEnabled(Boolean(cfg.gmail_watcher_enabled));
     setGmailPollMinutes(Number(cfg.gmail_poll_minutes || 15));
@@ -94,6 +96,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
           default_gemini_flash: geminiFlash.trim() || 'gemini-3.5-flash-lite',
           default_gemini_pro: geminiPro.trim() || 'gemini-3.5-flash-lite',
           lock_local_llm: lockLocalLlm,
+          local_thinking_enabled: localThinkingEnabled,
           gmail_address: gmailAddress.trim(),
           gmail_watcher_enabled: gmailWatcherEnabled,
           gmail_poll_minutes: Math.max(2, Number(gmailPollMinutes) || 15),
@@ -267,7 +270,7 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
         </div>
         {testResult && <div className="text-xs text-indigo-300">{testResult}</div>}
 
-        <div className="pt-2 border-t border-slate-800">
+        <div className="pt-2 border-t border-slate-800 space-y-2.5">
           <label className="flex items-start gap-3 rounded-lg bg-slate-950/70 border border-slate-800 p-3 cursor-pointer hover:border-indigo-500/40">
             <input
               type="checkbox"
@@ -281,6 +284,22 @@ export function SettingsPage({ onRefreshGlobal }: { onRefreshGlobal: () => void 
               </div>
               <div className="text-[11px] text-slate-400 mt-0.5">
                 Forces every bot and Telegram chat to use local <code className="text-slate-300">llama.cpp</code> only (auto-starts <code className="text-slate-300">llama-server</code> on demand; never routes or falls back to Gemini).
+              </div>
+            </div>
+          </label>
+          <label className="flex items-start gap-3 rounded-lg bg-slate-950/70 border border-slate-800 p-3 cursor-pointer hover:border-indigo-500/40">
+            <input
+              type="checkbox"
+              checked={localThinkingEnabled}
+              onChange={(e) => setLocalThinkingEnabled(e.target.checked)}
+              className="mt-0.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
+            />
+            <div>
+              <div className="text-xs font-semibold text-white">
+                Enable Local LLM Thinking Mode (<code>&lt;think&gt;</code> Reasoning)
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                OFF = Fast Mode (~1–3s replies for everyday Mac/Telegram commands). ON = deeper step-by-step reasoning for coding &amp; analysis (or toggle via <code className="text-slate-300">/think on</code> / <code className="text-slate-300">/think off</code>).
               </div>
             </div>
           </label>

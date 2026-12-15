@@ -77,6 +77,7 @@ class AppConfig(BaseModel):
     default_gemini_flash: str = "gemini-3.5-flash-lite"
     default_gemini_pro: str = "gemini-3.5-flash-lite"
     lock_local_llm: bool = False
+    local_thinking_enabled: bool = False
     default_bot_id: str = "optimus"
     telegram_allowed_user_ids: list[int] = Field(default_factory=list)
     telegram_pairing_code: str = ""
