@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ class ToolCallRequest:
     id: str
     name: str
     arguments: dict[str, Any]
+    thought_signature: bytes | None = None
 
 
 @dataclass
@@ -360,11 +362,22 @@ class LLMRouter:
                 if text:
                     parts.append(types.Part.from_text(text=text))
                 for tc in m.get("tool_calls") or []:
-                    parts.append(
-                        types.Part.from_function_call(
-                            name=tc["name"], args=tc.get("arguments") or {}
+                    ts = tc.get("thought_signature")
+                    if isinstance(ts, bytes) and ts:
+                        parts.append(
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name=tc["name"], args=tc.get("arguments") or {}
+                                ),
+                                thought_signature=ts,
+                            )
                         )
-                    )
+                    else:
+                        parts.append(
+                            types.Part.from_function_call(
+                                name=tc["name"], args=tc.get("arguments") or {}
+                            )
+                        )
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))
                 idx += 1
@@ -402,6 +415,16 @@ class LLMRouter:
         )
 
         def _invoke() -> Any:
+            ca_path = certifi.where()
+            for k in (
+                "SSL_CERT_FILE",
+                "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE",
+                "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            ):
+                cur = os.environ.get(k, "")
+                if not cur or not os.path.exists(cur):
+                    os.environ[k] = ca_path
             client = genai.Client(api_key=key)
             return client.models.generate_content(
                 model=model_name,
@@ -417,16 +440,18 @@ class LLMRouter:
             if not cand.content or not cand.content.parts:
                 continue
             for part in cand.content.parts:
-                if getattr(part, "text", None):
+                if getattr(part, "text", None) and getattr(part, "thought", False) is not True:
                     text_chunks.append(part.text)
                 fc = getattr(part, "function_call", None)
                 if fc:
                     args = dict(fc.args) if fc.args else {}
+                    raw_ts = getattr(part, "thought_signature", None)
                     calls.append(
                         ToolCallRequest(
                             id=f"tc_{uuid.uuid4().hex[:8]}",
                             name=fc.name,
                             arguments=args,
+                            thought_signature=raw_ts if isinstance(raw_ts, bytes) else None,
                         )
                     )
 

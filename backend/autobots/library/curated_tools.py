@@ -8,6 +8,8 @@ import importlib.util
 import json
 import re
 import time
+import urllib.parse
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +22,12 @@ from ..config import ConfigManager, get_ssl_context
 from ..db import Database, new_id, utc_now
 from ..gmail_watcher import GmailWatcher
 from ..memory import MemoryManager
+
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 DANGEROUS_SHELL_PATTERNS = [
@@ -677,34 +685,88 @@ class ToolRegistry:
 
         if name == "web_search":
             q = str(args.get("query", "")).strip()
-            max_res = int(args.get("max_results") or 5)
+            if not q:
+                return "Missing search query."
+            max_res = max(1, min(int(args.get("max_results") or 5), 10))
             ssl_ctx = get_ssl_context()
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, verify=ssl_ctx) as client:
-                resp = await client.post(
-                    "https://lite.duckduckgo.com/lite/",
-                    data={"q": q},
-                    headers={"User-Agent": "Autobots/1.0"},
+            results: list[str] = []
+            seen_urls: set[str] = set()
+
+            def _parse_rss(xml_text: str, limit: int) -> None:
+                try:
+                    root = ET.fromstring(xml_text)
+                except Exception:
+                    return
+                for item in root.findall(".//item"):
+                    if len(results) >= limit:
+                        break
+                    title = html.unescape(item.findtext("title") or "").strip()
+                    href = (item.findtext("link") or "").strip()
+                    desc = html.unescape(re.sub(r"<[^>]+>", " ", item.findtext("description") or "")).strip()
+                    desc = re.sub(r"\s+", " ", desc)
+                    pub = (item.findtext("pubDate") or "").strip()
+                    if not title or href in seen_urls:
+                        continue
+                    seen_urls.add(href)
+                    tail = f"{desc} ({pub})" if desc and pub else (desc or pub)
+                    results.append(f"{len(results)+1}. {title}\n   URL: {href}\n   {tail}".strip())
+
+            async with httpx.AsyncClient(
+                timeout=15.0, follow_redirects=True, verify=ssl_ctx, trust_env=False
+            ) as client:
+                try:
+                    bing_resp = await client.get(
+                        f"https://www.bing.com/search?q={urllib.parse.quote(q)}&format=rss",
+                        headers={"User-Agent": _BROWSER_UA},
+                    )
+                    if bing_resp.status_code == 200:
+                        _parse_rss(bing_resp.text, max_res)
+                except Exception:
+                    pass
+
+                wants_news = any(
+                    kw in q.lower() for kw in ("news", "latest", "today", "recent", "current", "2026", "rate", "price")
                 )
-                resp.raise_for_status()
-            links = re.findall(
-                r'<a[^>]+class=["\']result-link["\'][^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
-                resp.text,
-                re.DOTALL | re.IGNORECASE,
-            )
-            snippets = re.findall(
-                r'<td[^>]+class=["\']result-snippet["\'][^>]*>(.*?)</td>',
-                resp.text,
-                re.DOTALL | re.IGNORECASE,
-            )
-            results = []
-            for idx, (href, title_raw) in enumerate(links[:max_res]):
-                title = html.unescape(re.sub(r"<[^>]+>", "", title_raw)).strip()
-                snip = (
-                    html.unescape(re.sub(r"<[^>]+>", "", snippets[idx])).strip()
-                    if idx < len(snippets)
-                    else ""
-                )
-                results.append(f"{idx+1}. {title}\n   URL: {href}\n   {snip}")
+                if len(results) < max_res or wants_news:
+                    try:
+                        gn_resp = await client.get(
+                            f"https://news.google.com/rss/search?q={urllib.parse.quote(q)}&hl=en-MY&gl=MY&ceid=MY:en",
+                            headers={"User-Agent": _BROWSER_UA},
+                        )
+                        if gn_resp.status_code == 200:
+                            _parse_rss(gn_resp.text, max_res)
+                    except Exception:
+                        pass
+
+                if not results:
+                    try:
+                        resp = await client.post(
+                            "https://lite.duckduckgo.com/lite/",
+                            data={"q": q},
+                            headers={"User-Agent": _BROWSER_UA},
+                        )
+                        resp.raise_for_status()
+                        links = re.findall(
+                            r'<a[^>]+class=["\']result-link["\'][^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+                            resp.text,
+                            re.DOTALL | re.IGNORECASE,
+                        )
+                        snippets = re.findall(
+                            r'<td[^>]+class=["\']result-snippet["\'][^>]*>(.*?)</td>',
+                            resp.text,
+                            re.DOTALL | re.IGNORECASE,
+                        )
+                        for idx, (href, title_raw) in enumerate(links[:max_res]):
+                            title = html.unescape(re.sub(r"<[^>]+>", "", title_raw)).strip()
+                            snip = (
+                                html.unescape(re.sub(r"<[^>]+>", "", snippets[idx])).strip()
+                                if idx < len(snippets)
+                                else ""
+                            )
+                            results.append(f"{len(results)+1}. {title}\n   URL: {href}\n   {snip}")
+                    except Exception:
+                        pass
+
             return "\n\n".join(results) if results else "No search results returned."
 
         if name == "web_fetch":
@@ -713,8 +775,10 @@ class ToolRegistry:
                 return "URL must start with http:// or https://"
             max_chars = int(args.get("max_chars") or 8000)
             ssl_ctx = get_ssl_context()
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, verify=ssl_ctx) as client:
-                resp = await client.get(url, headers={"User-Agent": "Autobots/1.0"})
+            async with httpx.AsyncClient(
+                timeout=20.0, follow_redirects=True, verify=ssl_ctx, trust_env=False
+            ) as client:
+                resp = await client.get(url, headers={"User-Agent": _BROWSER_UA})
                 resp.raise_for_status()
             text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", resp.text, flags=re.DOTALL | re.I)
             text = html.unescape(re.sub(r"<[^>]+>", " ", text))

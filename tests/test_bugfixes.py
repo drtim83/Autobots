@@ -1080,6 +1080,142 @@ async def test_agent_loop_prevents_duplicate_approval_spam(
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_gemini_preserves_thought_signature_on_function_calls(tmp_home: Path) -> None:
+    cfg = ConfigManager(tmp_home)
+    cfg.set_secrets({"GEMINI_API_KEY": "fake-key"})
+    router = LLMRouter(cfg, LlamaManager(cfg))
+
+    captured_turns: list[list] = []
+
+    class FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.models = self
+
+        def generate_content(self, model, contents, config):
+            captured_turns.append(list(contents))
+            cand = MagicMock()
+            if len(captured_turns) == 1:
+                thought_part = MagicMock()
+                thought_part.text = "internal thought"
+                thought_part.thought = True
+                thought_part.function_call = None
+
+                fc_part = MagicMock()
+                fc_part.text = None
+                fc_part.thought = False
+                fc_part.function_call = MagicMock()
+                fc_part.function_call.name = "web_search"
+                fc_part.function_call.args = {"query": "usd myr"}
+                fc_part.thought_signature = b"sig_gem35"
+                cand.content.parts = [thought_part, fc_part]
+            else:
+                text_part = MagicMock()
+                text_part.text = "USD/MYR is 4.45"
+                text_part.thought = False
+                text_part.function_call = None
+                cand.content.parts = [text_part]
+            resp = MagicMock()
+            resp.candidates = [cand]
+            return resp
+
+    with patch("google.genai.Client", FakeClient):
+        r1 = await router._call_gemini(
+            messages=[{"role": "user", "content": "Rate?"}],
+            tools=[],
+            model_name="gemini-3.5-flash-lite",
+            media_parts=[],
+            temperature=0.2,
+        )
+        assert r1.text == ""
+        assert len(r1.tool_calls) == 1
+        assert r1.tool_calls[0].thought_signature == b"sig_gem35"
+
+        r2 = await router._call_gemini(
+            messages=[
+                {"role": "user", "content": "Rate?"},
+                {
+                    "role": "assistant",
+                    "content": r1.text,
+                    "tool_calls": [
+                        {
+                            "id": r1.tool_calls[0].id,
+                            "name": r1.tool_calls[0].name,
+                            "arguments": r1.tool_calls[0].arguments,
+                            "thought_signature": r1.tool_calls[0].thought_signature,
+                        }
+                    ],
+                },
+                {"role": "tool", "name": "web_search", "content": "1 USD = 4.45 MYR"},
+            ],
+            tools=[],
+            model_name="gemini-3.5-flash-lite",
+            media_parts=[],
+            temperature=0.2,
+        )
+        assert r2.text == "USD/MYR is 4.45"
+        model_turn_parts = captured_turns[1][1].parts
+        assert model_turn_parts[0].function_call.name == "web_search"
+        assert model_turn_parts[0].thought_signature == b"sig_gem35"
+
+
+@pytest.mark.asyncio
+async def test_web_search_parses_bing_and_gnews_rss(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from autobots.approvals import ApprovalManager
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    bing_xml = """<?xml version="1.0" encoding="utf-8" ?>
+    <rss version="2.0"><channel>
+      <item><title>1 USD to MYR - Xe</title><link>https://www.xe.com/usd-myr</link><description>1 USD = 4.45 MYR today.</description></item>
+    </channel></rss>"""
+
+    gnews_xml = """<?xml version="1.0" encoding="utf-8" ?>
+    <rss version="2.0"><channel>
+      <item><title>Ringgit Update - Bloomberg</title><link>https://bloomberg.com/myr</link><description>Ringgit trades steady.</description><pubDate>Tue, 15 Dec 2026 12:00:00 GMT</pubDate></item>
+    </channel></rss>"""
+
+    class FakeResp:
+        def __init__(self, txt: str) -> None:
+            self.status_code = 200
+            self.text = txt
+
+    class FakeClient:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+        async def get(self, url: str, **_kw):
+            return FakeResp(gnews_xml if "news.google.com" in url else bing_xml)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "ws_rss.db")
+    await db.connect()
+    try:
+        reg = ToolRegistry(cfg, db, MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))), ApprovalManager(db, WSHub()))
+        ctx = ToolExecutionContext(bot_id="teletraan", session_id="s1", sandbox_dir=tmp_home)
+        status, out = await reg.execute("web_search", {"query": "USD to MYR latest", "max_results": 5}, ctx)
+        assert status == "ok"
+        assert "1 USD to MYR - Xe" in out
+        assert "1 USD = 4.45 MYR today." in out
+        assert "Ringgit Update - Bloomberg" in out
+    finally:
+        await db.close()
+
+
+
+
 
 
 

@@ -234,7 +234,16 @@ class AgentRunner:
                     "role": "assistant",
                     "content": resp.text,
                     "tool_calls": [
-                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                        {
+                            "id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                            **(
+                                {"thought_signature": tc.thought_signature}
+                                if tc.thought_signature
+                                else {}
+                            ),
+                        }
                         for tc in resp.tool_calls
                     ],
                 }
