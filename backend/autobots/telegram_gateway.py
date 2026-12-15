@@ -25,6 +25,7 @@ from .approvals import ApprovalManager
 from .bot_registry import BotRegistry
 from .config import ConfigManager
 from .gmail_watcher import GmailWatcher
+from .google_workspace import GoogleWorkspaceClient
 from .library.curated_skills import CuratedSkillManager
 from .llama_manager import LlamaManager
 from .macos_service import MacServiceManager
@@ -85,6 +86,7 @@ class TelegramGateway:
         scheduler: ProactiveScheduler,
         mac_service: MacServiceManager | None = None,
         gmail_watcher: GmailWatcher | None = None,
+        google_workspace: GoogleWorkspaceClient | None = None,
         voice_transcriber: VoiceTranscriber | None = None,
     ) -> None:
         self.cfg_mgr = cfg_mgr
@@ -98,6 +100,7 @@ class TelegramGateway:
         self.scheduler = scheduler
         self.mac_service = mac_service
         self.gmail_watcher = gmail_watcher
+        self.google_workspace = google_workspace
         self.voice_transcriber = voice_transcriber
 
         self._app: Application | None = None
@@ -168,6 +171,7 @@ class TelegramGateway:
             app.add_handler(CommandHandler("screenshot", self._cmd_screenshot))
             app.add_handler(CommandHandler("awake", self._cmd_awake))
             app.add_handler(CommandHandler("gmail", self._cmd_gmail))
+            app.add_handler(CommandHandler("google", self._cmd_google))
             app.add_handler(CommandHandler("status", self._cmd_status))
             app.add_handler(CommandHandler("swarm", self._cmd_swarm))
             app.add_handler(CommandHandler("swarm_status", self._cmd_swarm_status))
@@ -331,6 +335,7 @@ class TelegramGateway:
             "• /screenshot — Capture Mac screen & send image right here\n"
             "• /awake <on|off> — Toggle Mac caffeinate keep-awake\n"
             "• /gmail [recruiter|otp|all] — Check recent recruiter/ATS emails\n"
+            "• /google — Check or connect Google Workspace (Gmail/Calendar/Drive)\n"
             "• /status — System RAM, llama-server & fleet status\n"
             "• /swarm <goal> — Launch multi-agent Coordinator + Workers\n"
             "• /swarm_status [run_id] — Inspect swarm runs\n"
@@ -557,16 +562,62 @@ class TelegramGateway:
         else:
             await msg.reply_text("Usage: /awake <on|off>")
 
+    async def _cmd_google(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        if self.google_workspace is None:
+            await msg.reply_text("Google Workspace client unavailable.")
+            return
+        st = self.google_workspace.status()
+        if st["connected"]:
+            await msg.reply_text(
+                f"✅ Google Workspace connected ({st.get('email') or 'authorized'}).\n"
+                "Tools ready: Gmail, Calendar, Drive, Docs, Sheets, Slides."
+            )
+            return
+        if not st["client_secret_found"]:
+            await msg.reply_text(
+                "⚠️ Google OAuth client_secret_*.json not found in ~/Downloads.\n"
+                f"Download Desktop OAuth JSON from Google Cloud Console, then open:\n{st['oauth_start_url']}"
+            )
+            return
+        await msg.reply_text(
+            f"🔐 Google OAuth client secret ready!\nOpen this link on your Mac to sign in once:\n{st['oauth_start_url']}"
+        )
+
     async def _cmd_gmail(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
             return
         msg = update.effective_message
         if not msg:
             return
+        qkind = (context.args[0].strip().lower() if context.args else "recruiter")
+        if self.google_workspace and self.google_workspace.is_connected():
+            q_map = {
+                "recruiter": "(interview OR shortlisted OR screening OR recruiter OR application OR \"Thank you for applying\")",
+                "otp": "(verification code OR OTP OR security code OR verify your email)",
+                "all": "in:inbox",
+            }
+            try:
+                items = await self.google_workspace.gmail_search(q_map.get(qkind, qkind), max_results=6)
+                if not items:
+                    await msg.reply_text(f"📭 No recent Gmail messages matching '{qkind}'.")
+                    return
+                lines = [f"📩 Recent Gmail ({qkind}):"]
+                for i, m in enumerate(items, 1):
+                    lines.append(f"{i}. {m['subject']}\n   {m['from']}\n   {m.get('snippet', '')[:160]}")
+                for chunk in _chunk_text("\n\n".join(lines)):
+                    await msg.reply_text(chunk)
+                return
+            except Exception as exc:
+                await msg.reply_text(f"Gmail API error: {exc}")
+                return
         if self.gmail_watcher is None:
             await msg.reply_text("Gmail watcher unavailable.")
             return
-        qkind = (context.args[0].strip().lower() if context.args else "recruiter")
         res = await self.gmail_watcher.fetch_recent(query_kind=qkind, limit=6)
         if not res.get("ok"):
             await msg.reply_text(str(res.get("error") or "Gmail check failed."))

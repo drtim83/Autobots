@@ -1214,6 +1214,191 @@ async def test_web_search_parses_bing_and_gnews_rss(
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_google_workspace_oauth_pkce_and_token_refresh(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import time
+    import urllib.parse
+    import httpx
+    from autobots.google_workspace import GoogleWorkspaceClient
+
+    cfg = ConfigManager(tmp_home)
+    gws = GoogleWorkspaceClient(cfg)
+    gws.secret_path.write_text(
+        json.dumps(
+            {
+                "installed": {
+                    "client_id": "cid-123.apps.googleusercontent.com",
+                    "client_secret": "csec-456",
+                    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    auth_url = gws.build_auth_url("http://127.0.0.1:8787/api/google/oauth/callback")
+    parsed = urllib.parse.urlparse(auth_url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    assert qs["client_id"] == ["cid-123.apps.googleusercontent.com"]
+    assert qs["code_challenge_method"] == ["S256"]
+    state = qs["state"][0]
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+        async def post(self, _url: str, data: dict):
+            if data.get("grant_type") == "authorization_code":
+                return FakeResp(
+                    200,
+                    {"access_token": "tok_init", "refresh_token": "ref_123", "expires_in": 3600},
+                )
+            if data.get("grant_type") == "refresh_token":
+                return FakeResp(
+                    200,
+                    {"access_token": "tok_refreshed", "expires_in": 3600},
+                )
+            return FakeResp(400, {"error": "bad"})
+
+        async def get(self, _url: str, headers=None):
+            return FakeResp(200, {"email": "timothy.tok@gmail.com"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    st = await gws.exchange_code("code_abc", state)
+    assert st["connected"] is True
+    assert st["email"] == "timothy.tok@gmail.com"
+    assert await gws.get_access_token() == "tok_init"
+
+    # Force expiry to trigger automatic refresh_token flow
+    tok_json = json.loads(gws.token_path.read_text(encoding="utf-8"))
+    tok_json["expires_at"] = time.time() - 10
+    gws.token_path.write_text(json.dumps(tok_json), encoding="utf-8")
+    assert await gws.get_access_token() == "tok_refreshed"
+
+
+@pytest.mark.asyncio
+async def test_google_workspace_tools_and_approval_gates(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from fastapi.testclient import TestClient
+    from autobots.approvals import ApprovalManager
+    from autobots.db import Database
+    from autobots.google_workspace import GoogleWorkspaceClient
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.server import create_app
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    gws = GoogleWorkspaceClient(cfg)
+    gws.secret_path.write_text(
+        json.dumps({"installed": {"client_id": "cid", "client_secret": "csec"}}),
+        encoding="utf-8",
+    )
+    gws.token_path.write_text(
+        json.dumps({"access_token": "tok", "refresh_token": "ref", "expires_at": 9999999999, "email": "timothy.tok@gmail.com"}),
+        encoding="utf-8",
+    )
+
+    db = Database(tmp_home / "gws_tools.db")
+    await db.connect()
+    try:
+        approvals = ApprovalManager(db, WSHub())
+        approval_calls: list[str] = []
+
+        async def fake_approve(_bot, _sid, tname, _args, _reason):
+            approval_calls.append(tname)
+            return tname != "gws_gmail"  # approve calendar/docs/sheets, deny gmail send
+
+        approvals.request_approval = fake_approve  # type: ignore[method-assign]
+        reg = ToolRegistry(
+            cfg,
+            db,
+            MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))),
+            approvals,
+            google_workspace=gws,
+        )
+
+        async def fake_req(method, url, **_kw):
+            if "gmail/v1/users/me/messages" in url and method == "GET":
+                return {"messages": [{"id": "m1"}]} if "m1" not in url else {
+                    "id": "m1",
+                    "snippet": "Interview tomorrow",
+                    "payload": {"headers": [{"name": "From", "value": "hr@acme.com"}, {"name": "Subject", "value": "Interview"}, {"name": "Date", "value": "Today"}]},
+                }
+            if "gmail/v1/users/me/drafts" in url:
+                return {"id": "d1"}
+            if "calendar/v3/calendars/primary/events" in url and method == "GET":
+                return {"items": [{"id": "e1", "summary": "Board Sync", "start": {"dateTime": "2026-12-16T09:00:00+08:00"}, "end": {"dateTime": "2026-12-16T10:00:00+08:00"}}]}
+            if "calendar/v3/calendars/primary/events" in url and method == "POST":
+                return {"id": "e2", "htmlLink": "https://cal/e2"}
+            if "drive/v3/files" in url:
+                return {"files": [{"id": "f1", "name": "Strategy.docx", "mimeType": "application/vnd.google-apps.document"}]}
+            if "docs.googleapis.com" in url:
+                return {"title": "Architecture Plan", "body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": "Hello Docs"}}]}}]}}
+            if "sheets.googleapis.com" in url and method == "GET":
+                return {"values": [["Role", "Status"], ["Visa", "Applied"]]}
+            if "slides.googleapis.com" in url:
+                return {"title": "AI Deck", "slides": [{"pageElements": [{"shape": {"text": {"textElements": [{"textRun": {"content": "Slide One"}}]}}}]}]}
+            return {}
+
+        monkeypatch.setattr(gws, "_request", fake_req)
+        ctx = ToolExecutionContext(bot_id="ratchet", session_id="s1", sandbox_dir=tmp_home)
+
+        s, out = await reg.execute("gws_gmail", {"action": "search", "query": "interview"}, ctx)
+        assert s == "ok" and "Interview" in out
+        s, out = await reg.execute("gws_gmail", {"action": "draft", "to": "a@b.com", "subject": "Hi", "body": "Yo"}, ctx)
+        assert s == "ok" and "d1" in out
+        s, _ = await reg.execute("gws_gmail", {"action": "send", "to": "a@b.com", "subject": "Hi", "body": "Yo"}, ctx)
+        assert s == "denied"
+
+        s, out = await reg.execute("gws_calendar", {"action": "agenda"}, ctx)
+        assert s == "ok" and "Board Sync" in out
+        s, out = await reg.execute("gws_calendar", {"action": "create_event", "summary": "Call", "start_iso": "2026-12-16T10:00:00+08:00", "end_iso": "2026-12-16T11:00:00+08:00"}, ctx)
+        assert s == "ok" and "Created Google Calendar event" in out
+
+        s, out = await reg.execute("gws_drive", {"action": "list_recent"}, ctx)
+        assert s == "ok" and "Strategy.docx" in out
+        s, out = await reg.execute("gws_docs", {"action": "read", "document_id": "doc1"}, ctx)
+        assert s == "ok" and "Hello Docs" in out
+        s, out = await reg.execute("gws_sheets", {"action": "read", "spreadsheet_id": "sh1"}, ctx)
+        assert s == "ok" and "Visa | Applied" in out
+        s, out = await reg.execute("gws_slides", {"action": "read", "presentation_id": "sl1"}, ctx)
+        assert s == "ok" and "Slide One" in out
+        assert approval_calls == ["gws_gmail", "gws_calendar"]
+
+        # Verify FastAPI /api/google/status route
+        app = create_app(tmp_home)
+        with TestClient(app) as tc:
+            r = tc.get("/api/google/status")
+            assert r.status_code == 200
+            assert r.json()["connected"] is True
+            assert r.json()["email"] == "timothy.tok@gmail.com"
+    finally:
+        await db.close()
+
+
+
 
 
 

@@ -7,9 +7,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,7 @@ from .config import ConfigManager, get_autobots_home, get_repo_root
 from .custom_studio import CustomStudioManager, generate_tool_code
 from .db import Database
 from .gmail_watcher import GmailWatcher
+from .google_workspace import GoogleWorkspaceClient
 from .library.curated_skills import CuratedSkillManager
 from .library.curated_tools import ToolRegistry
 from .llama_manager import LlamaManager
@@ -200,6 +201,7 @@ class AutobotsRuntime:
         self.skills = CuratedSkillManager(self.cfg_mgr)
         self.mac_service = MacServiceManager(self.cfg_mgr)
         self.gmail_watcher = GmailWatcher(self.cfg_mgr)
+        self.google_workspace = GoogleWorkspaceClient(self.cfg_mgr)
         self.voice_transcriber = VoiceTranscriber(self.cfg_mgr)
         self.tools = ToolRegistry(
             self.cfg_mgr,
@@ -207,6 +209,7 @@ class AutobotsRuntime:
             self.memory,
             self.approvals,
             gmail_watcher=self.gmail_watcher,
+            google_workspace=self.google_workspace,
         )
         self.studio = CustomStudioManager(self.cfg_mgr, self.skills, self.router)
         self.runner = AgentRunner(
@@ -243,6 +246,7 @@ class AutobotsRuntime:
             self.scheduler,
             mac_service=self.mac_service,
             gmail_watcher=self.gmail_watcher,
+            google_workspace=self.google_workspace,
             voice_transcriber=self.voice_transcriber,
         )
 
@@ -737,6 +741,7 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
                 "poll_minutes": rt.cfg_mgr.config.gmail_poll_minutes,
                 "app_password_configured": bool(rt.cfg_mgr.get_secret("GMAIL_APP_PASSWORD")),
             },
+            "google_workspace": rt.google_workspace.status(),
         }
 
     @app.post("/api/system/launch-agent")
@@ -753,6 +758,62 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
             address=req.address or None,
             app_password=req.app_password or None,
         )
+
+    @app.get("/api/google/status")
+    async def google_status() -> dict[str, Any]:
+        return rt.google_workspace.status()
+
+    @app.post("/api/google/import-secret")
+    async def google_import_secret(req: PrereqTestReq | None = None) -> dict[str, Any]:
+        return rt.google_workspace.import_secret_from_downloads(req.value if req else None)
+
+    @app.get("/api/google/oauth/start")
+    async def google_oauth_start(request: Request) -> Any:
+        st = rt.google_workspace.status()
+        if not st["client_secret_found"]:
+            html_body = (
+                "<html><body style='font-family:-apple-system,sans-serif;max-width:620px;margin:48px auto;line-height:1.5'>"
+                "<h2>Google Workspace OAuth Client Secret Needed</h2>"
+                "<p>Download your Desktop OAuth <code>client_secret_*.json</code> from Google Cloud Console into "
+                "<code>~/Downloads</code>, then refresh this page.</p>"
+                "<ol><li>Enable Gmail, Calendar, Drive, Docs, Sheets &amp; Slides APIs in console.cloud.google.com</li>"
+                "<li>Configure OAuth Consent Screen &amp; add <code>timothy.tok@gmail.com</code> as Test user</li>"
+                "<li>Create OAuth Client ID (Desktop app) &rarr; Download JSON to Downloads</li></ol>"
+                "</body></html>"
+            )
+            return HTMLResponse(html_body, status_code=400)
+        cfg = rt.cfg_mgr.config
+        redirect_uri = f"http://{cfg.host}:{cfg.port}/api/google/oauth/callback"
+        url = rt.google_workspace.build_auth_url(redirect_uri)
+        return RedirectResponse(url)
+
+    @app.get("/api/google/oauth/callback")
+    async def google_oauth_callback(code: str = "", state: str = "", error: str = "") -> Any:
+        if error:
+            return HTMLResponse(
+                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Google Sign-In Error</h2><p>{error}</p></body></html>",
+                status_code=400,
+            )
+        if not code or not state:
+            return HTMLResponse(
+                "<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>Missing OAuth code/state.</h2></body></html>",
+                status_code=400,
+            )
+        try:
+            st = await rt.google_workspace.exchange_code(code, state)
+            email_lbl = st.get("email") or "your Google account"
+            return HTMLResponse(
+                f"<html><body style='font-family:-apple-system,sans-serif;max-width:560px;margin:48px auto'>"
+                f"<h2>✅ Google Workspace Connected!</h2>"
+                f"<p>Authorized <strong>{email_lbl}</strong> for Gmail, Calendar, Drive, Docs, Sheets, and Slides.</p>"
+                f"<p>You can close this tab and use Telegram (<code>@ratchet check my google calendar</code> or <code>/google</code>).</p>"
+                f"</body></html>"
+            )
+        except Exception as exc:
+            return HTMLResponse(
+                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ OAuth Failed</h2><p>{exc}</p></body></html>",
+                status_code=400,
+            )
 
     @app.get("/api/docs/{slug}")
     async def get_doc(slug: str) -> dict[str, Any]:

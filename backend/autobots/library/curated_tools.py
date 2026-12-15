@@ -21,6 +21,7 @@ from ..approvals import ApprovalManager
 from ..config import ConfigManager, get_ssl_context
 from ..db import Database, new_id, utc_now
 from ..gmail_watcher import GmailWatcher
+from ..google_workspace import GoogleWorkspaceClient
 from ..memory import MemoryManager
 
 
@@ -130,12 +131,14 @@ class ToolRegistry:
         memory_mgr: MemoryManager,
         approval_mgr: ApprovalManager,
         gmail_watcher: GmailWatcher | None = None,
+        google_workspace: GoogleWorkspaceClient | None = None,
     ) -> None:
         self.cfg_mgr = cfg_mgr
         self.db = db
         self.memory_mgr = memory_mgr
         self.approval_mgr = approval_mgr
         self.gmail_watcher = gmail_watcher
+        self.google_workspace = google_workspace
         self._builtin_specs = self._build_builtin_specs()
 
     def _build_builtin_specs(self) -> list[dict[str, Any]]:
@@ -468,6 +471,112 @@ class ToolRegistry:
                         "max_chars": {"type": "integer", "description": "Max characters to return (default 14000)."},
                     },
                     "required": ["action"],
+                },
+            },
+            {
+                "name": "gws_gmail",
+                "source": "curated",
+                "category": "Google Workspace",
+                "risk_level": "requires_approval",
+                "description": "Search, read, draft, or send emails via Google Workspace Gmail API (sending requires approval).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "One of: search, read, draft, send"},
+                        "query": {"type": "string", "description": "Gmail search query (e.g. 'in:inbox recruiter', 'is:unread')."},
+                        "message_id": {"type": "string", "description": "Gmail message ID for 'read'."},
+                        "to": {"type": "string", "description": "Recipient email for 'draft' or 'send'."},
+                        "subject": {"type": "string", "description": "Subject for 'draft' or 'send'."},
+                        "body": {"type": "string", "description": "Plain text body for 'draft' or 'send'."},
+                        "limit": {"type": "integer", "description": "Max messages for 'search' (default 8)."},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "gws_calendar",
+                "source": "curated",
+                "category": "Google Workspace",
+                "risk_level": "requires_approval",
+                "description": "List upcoming Google Calendar events or create a new event (creating requires approval).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "One of: agenda, create_event"},
+                        "days": {"type": "integer", "description": "Lookahead days for 'agenda' (default 7)."},
+                        "summary": {"type": "string", "description": "Event title for 'create_event'."},
+                        "start_iso": {"type": "string", "description": "Start ISO datetime/date (e.g. '2026-12-16T10:00:00+08:00')."},
+                        "end_iso": {"type": "string", "description": "End ISO datetime/date."},
+                        "description": {"type": "string", "description": "Optional event notes."},
+                        "location": {"type": "string", "description": "Optional meeting location/link."},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "gws_drive",
+                "source": "curated",
+                "category": "Google Workspace",
+                "risk_level": "safe",
+                "description": "Search Google Drive files, list recent files, or read a file's text/CSV content.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "One of: search, list_recent, read_file"},
+                        "query": {"type": "string", "description": "Filename keyword for 'search'."},
+                        "file_id": {"type": "string", "description": "Google Drive file ID for 'read_file'."},
+                        "limit": {"type": "integer", "description": "Max files to return (default 10)."},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "gws_docs",
+                "source": "curated",
+                "category": "Google Workspace",
+                "risk_level": "requires_approval",
+                "description": "Read, create, or append text to Google Docs (create/append require approval).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "One of: read, create, append"},
+                        "document_id": {"type": "string", "description": "Google Doc ID for 'read' or 'append'."},
+                        "title": {"type": "string", "description": "Document title for 'create'."},
+                        "text": {"type": "string", "description": "Body/text to write or append."},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "gws_sheets",
+                "source": "curated",
+                "category": "Google Workspace",
+                "risk_level": "requires_approval",
+                "description": "Read ranges or append rows in Google Sheets (append_row requires approval).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "One of: read, append_row"},
+                        "spreadsheet_id": {"type": "string", "description": "Google Spreadsheet ID."},
+                        "range": {"type": "string", "description": "A1 range (default 'A1:Z50')."},
+                        "values": {"type": "array", "items": {"type": "string"}, "description": "Row cell values for 'append_row'."},
+                    },
+                    "required": ["action", "spreadsheet_id"],
+                },
+            },
+            {
+                "name": "gws_slides",
+                "source": "curated",
+                "category": "Google Workspace",
+                "risk_level": "safe",
+                "description": "Read slide text from a Google Slides presentation.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "Use 'read'."},
+                        "presentation_id": {"type": "string", "description": "Google Slides presentation ID."},
+                    },
+                    "required": ["presentation_id"],
                 },
             },
         ]
@@ -1099,13 +1208,32 @@ class ToolRegistry:
             return f"Attached file ({resolved.stat().st_size} bytes): {resolved}\n[{marker}:{resolved}]"
 
         if name == "gmail_check":
-            if self.gmail_watcher is None:
-                return "Gmail watcher is unavailable in this execution context."
             qkind = str(args.get("query_kind") or "recruiter").strip().lower()
             try:
                 lim = int(args.get("limit") or 8)
             except Exception:
                 lim = 8
+            if self.google_workspace and self.google_workspace.is_connected():
+                q_map = {
+                    "recruiter": "(interview OR shortlisted OR screening OR recruiter OR application OR \"Thank you for applying\")",
+                    "otp": "(verification code OR OTP OR security code OR verify your email)",
+                    "all": "in:inbox",
+                }
+                msgs = await self.google_workspace.gmail_search(q_map.get(qkind, qkind), max_results=lim)
+                if not msgs:
+                    return f"No matching Gmail messages for filter '{qkind}'."
+                lines = [f"Recent Gmail ({qkind}, {len(msgs)}):"]
+                for idx, m in enumerate(msgs, 1):
+                    lines.append(
+                        f"{idx}. {m.get('subject')}\n"
+                        f"   From: {m.get('from')}\n"
+                        f"   Date: {m.get('date')}\n"
+                        f"   Snippet: {m.get('snippet', '')[:220]}"
+                    )
+                return "\n".join(lines)
+
+            if self.gmail_watcher is None:
+                return "Gmail watcher is unavailable in this execution context."
             res = await self.gmail_watcher.fetch_recent(query_kind=qkind, limit=lim)
             if not res.get("ok"):
                 return str(res.get("error") or "Failed to query Gmail.")
@@ -1167,5 +1295,172 @@ class ToolRegistry:
                 return await asyncio.to_thread(_read_pdf_sync)
 
             return f"Unknown pdf_triage action '{action}'. Use list_downloads or read_pdf."
+
+        if name.startswith("gws_"):
+            gws = self.google_workspace
+            if not gws or not gws.is_connected():
+                url = (gws.status().get("oauth_start_url") if gws else "http://127.0.0.1:8787/api/google/oauth/start")
+                return (
+                    "Google Workspace is not connected yet. Put client_secret_*.json in Downloads "
+                    f"and sign in once at: {url}"
+                )
+            action = str(args.get("action") or "").strip().lower()
+
+            if name == "gws_gmail":
+                if action in ("", "search"):
+                    items = await gws.gmail_search(
+                        query=str(args.get("query") or "in:inbox"),
+                        max_results=int(args.get("limit") or 8),
+                    )
+                    if not items:
+                        return "No Gmail messages matched that query."
+                    return "\n".join(
+                        f"{i}. [{m['id']}] {m['subject']} — {m['from']} ({m['date']})\n   {m['snippet'][:180]}"
+                        for i, m in enumerate(items, 1)
+                    )
+                if action == "read":
+                    mid = str(args.get("message_id") or "").strip()
+                    if not mid:
+                        return "Missing message_id."
+                    m = await gws.gmail_read(mid)
+                    return f"From: {m['from']}\nSubject: {m['subject']}\nDate: {m['date']}\n\n{m['body']}"
+                if action == "draft":
+                    res = await gws.gmail_create_draft(
+                        to=str(args.get("to") or ""),
+                        subject=str(args.get("subject") or ""),
+                        body=str(args.get("body") or ""),
+                    )
+                    return f"Created Gmail draft ID: {res.get('id', '')}"
+                if action == "send":
+                    to = str(args.get("to") or "").strip()
+                    subj = str(args.get("subject") or "").strip()
+                    body = str(args.get("body") or "")
+                    ok = await self.approval_mgr.request_approval(
+                        ctx.bot_id,
+                        ctx.session_id,
+                        "gws_gmail",
+                        {"action": "send", "to": to, "subject": subj, "body": body[:300]},
+                        f"Send Gmail to {to}: {subj[:80]}",
+                    )
+                    if not ok:
+                        raise PermissionError("User denied gws_gmail send.")
+                    res = await gws.gmail_send(to=to, subject=subj, body=body)
+                    return f"Sent email (ID: {res.get('id', '')}) to {to}."
+                return f"Unknown gws_gmail action '{action}'."
+
+            if name == "gws_calendar":
+                if action in ("", "agenda"):
+                    evs = await gws.calendar_list_events(days=int(args.get("days") or 7))
+                    if not evs:
+                        return "No Google Calendar events scheduled in this range."
+                    return "\n".join(
+                        f"• {e['summary']} — {e['start']}" + (f" ({e['location']})" if e["location"] else "")
+                        for e in evs
+                    )
+                if action == "create_event":
+                    summary = str(args.get("summary") or "").strip()
+                    start_iso = str(args.get("start_iso") or "").strip()
+                    end_iso = str(args.get("end_iso") or "").strip()
+                    if not (summary and start_iso and end_iso):
+                        return "create_event requires summary, start_iso, and end_iso."
+                    ok = await self.approval_mgr.request_approval(
+                        ctx.bot_id,
+                        ctx.session_id,
+                        "gws_calendar",
+                        {"summary": summary, "start_iso": start_iso, "end_iso": end_iso},
+                        f"Create Google Calendar event: {summary} ({start_iso})",
+                    )
+                    if not ok:
+                        raise PermissionError("User denied gws_calendar create_event.")
+                    res = await gws.calendar_create_event(
+                        summary=summary,
+                        start_iso=start_iso,
+                        end_iso=end_iso,
+                        description=str(args.get("description") or ""),
+                        location=str(args.get("location") or ""),
+                    )
+                    return f"Created Google Calendar event '{summary}' ({res.get('htmlLink') or res.get('id', '')})."
+                return f"Unknown gws_calendar action '{action}'."
+
+            if name == "gws_drive":
+                if action in ("", "search", "list_recent"):
+                    q = "" if action == "list_recent" else str(args.get("query") or "")
+                    files = await gws.drive_search(query=q, max_results=int(args.get("limit") or 10))
+                    if not files:
+                        return "No matching Google Drive files found."
+                    return "\n".join(
+                        f"{i}. {f['name']} [{f['id']}] ({f.get('mimeType', '')})"
+                        for i, f in enumerate(files, 1)
+                    )
+                if action == "read_file":
+                    fid = str(args.get("file_id") or "").strip()
+                    if not fid:
+                        return "Missing file_id."
+                    return await gws.drive_read_file(fid)
+                return f"Unknown gws_drive action '{action}'."
+
+            if name == "gws_docs":
+                if action in ("", "read"):
+                    did = str(args.get("document_id") or "").strip()
+                    if not did:
+                        return "Missing document_id."
+                    return await gws.docs_read(did)
+                if action == "create":
+                    title = str(args.get("title") or "Untitled Autobots Doc").strip()
+                    txt = str(args.get("text") or "")
+                    ok = await self.approval_mgr.request_approval(
+                        ctx.bot_id,
+                        ctx.session_id,
+                        "gws_docs",
+                        {"action": "create", "title": title},
+                        f"Create Google Doc '{title}'",
+                    )
+                    if not ok:
+                        raise PermissionError("User denied gws_docs create.")
+                    res = await gws.docs_create(title=title, body=txt)
+                    return f"Created Google Doc '{res['title']}' (ID: {res['documentId']})."
+                if action == "append":
+                    did = str(args.get("document_id") or "").strip()
+                    txt = str(args.get("text") or "")
+                    if not (did and txt):
+                        return "append requires document_id and text."
+                    ok = await self.approval_mgr.request_approval(
+                        ctx.bot_id,
+                        ctx.session_id,
+                        "gws_docs",
+                        {"action": "append", "document_id": did, "text": txt[:200]},
+                        f"Append text to Google Doc {did}",
+                    )
+                    if not ok:
+                        raise PermissionError("User denied gws_docs append.")
+                    await gws.docs_append(did, txt)
+                    return f"Appended text to Google Doc {did}."
+                return f"Unknown gws_docs action '{action}'."
+
+            if name == "gws_sheets":
+                sid_sheet = str(args.get("spreadsheet_id") or "").strip()
+                rng = str(args.get("range") or "A1:Z50").strip()
+                if action in ("", "read"):
+                    return await gws.sheets_read(sid_sheet, range_name=rng)
+                if action == "append_row":
+                    vals = [str(v) for v in (args.get("values") or [])]
+                    ok = await self.approval_mgr.request_approval(
+                        ctx.bot_id,
+                        ctx.session_id,
+                        "gws_sheets",
+                        {"action": "append_row", "spreadsheet_id": sid_sheet, "range": rng, "values": vals},
+                        f"Append row to Google Sheet {sid_sheet}",
+                    )
+                    if not ok:
+                        raise PermissionError("User denied gws_sheets append_row.")
+                    await gws.sheets_append_row(sid_sheet, rng, vals)
+                    return f"Appended row to Sheet {sid_sheet} ({rng})."
+                return f"Unknown gws_sheets action '{action}'."
+
+            if name == "gws_slides":
+                pid = str(args.get("presentation_id") or "").strip()
+                if not pid:
+                    return "Missing presentation_id."
+                return await gws.slides_read(pid)
 
         raise KeyError(f"Unknown tool: {name}")
