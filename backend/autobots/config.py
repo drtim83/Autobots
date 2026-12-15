@@ -71,7 +71,7 @@ class AppConfig(BaseModel):
     llama_host: str = "127.0.0.1"
     llama_port: int = 8080
     llama_binary: str = ""
-    llama_ctx_size: int = 4096
+    llama_ctx_size: int = 8192
     llama_gpu_layers: int = 99
     default_local_model: str = ""
     default_gemini_flash: str = "gemini-3.5-flash-lite"

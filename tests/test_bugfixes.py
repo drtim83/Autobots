@@ -447,3 +447,82 @@ async def test_pdf_triage_lists_and_reads_pdf(tmp_home: Path) -> None:
     assert "PDF: sample.pdf (1 pages)" in out
 
 
+@pytest.mark.asyncio
+async def test_local_llm_coalesces_multiple_system_messages_and_sets_max_tokens(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from autobots.llm_router import LLMRouter
+
+    cfg = ConfigManager(tmp_home)
+    router = LLMRouter(cfg, LlamaManager(cfg))
+    captured_payloads: list[dict] = []
+
+    class FakeResp:
+        status_code = 200
+        text = "{}"
+
+        def json(self) -> dict:
+            return {"model": "local-gguf", "choices": [{"message": {"content": "ok"}}]}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+        async def post(self, _url: str, json: dict):
+            captured_payloads.append(json)
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kw: FakeClient())
+
+    res = await router._call_local(
+        messages=[
+            {"role": "system", "content": "Primary system prompt."},
+            {"role": "system", "content": "Compressed context summary."},
+            {"role": "user", "content": "Hello"},
+        ],
+        tools=[],
+        temperature=0.4,
+    )
+    assert res.text == "ok"
+    sent = captured_payloads[0]
+    sys_msgs = [m for m in sent["messages"] if m["role"] == "system"]
+    assert len(sys_msgs) == 1
+    assert sent["messages"][0]["role"] == "system"
+    assert "Primary system prompt." in sys_msgs[0]["content"]
+    assert "Compressed context summary." in sys_msgs[0]["content"]
+    assert sent["max_tokens"] == 1024
+
+    await router._call_local(
+        messages=[{"role": "user", "content": "Hi"}],
+        tools=[],
+        temperature=0.2,
+        max_tokens=256,
+        disable_thinking=True,
+    )
+    assert captured_payloads[1]["max_tokens"] == 256
+    assert captured_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # Oversized history must be trimmed to stay within llama_ctx_size budget
+    cfg.save_config({"llama_ctx_size": 2048})
+    await router._call_local(
+        messages=[
+            {"role": "system", "content": "Sys"},
+            {"role": "user", "content": "OLD " + ("x" * 6000)},
+            {"role": "assistant", "content": "OLD_REPLY " + ("y" * 6000)},
+            {"role": "user", "content": "LATEST_QUESTION"},
+        ],
+        tools=[],
+        temperature=0.2,
+    )
+    trimmed_msgs = captured_payloads[2]["messages"]
+    assert trimmed_msgs[0]["role"] == "system"
+    assert trimmed_msgs[-1]["content"] == "LATEST_QUESTION"
+    assert len(trimmed_msgs) == 2
+
+
+
+

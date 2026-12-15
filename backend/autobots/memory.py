@@ -188,6 +188,7 @@ class MemoryManager:
                     ],
                     policy="auto",
                     is_heartbeat=True,
+                    max_tokens=256,
                 )
                 if resp.text:
                     summary_text = f"[Earlier conversation summary]\n{resp.text}"

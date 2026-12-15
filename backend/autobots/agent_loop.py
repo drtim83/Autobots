@@ -81,7 +81,7 @@ class AgentRunner:
             for slug in enabled_skills:
                 sk = self.skills.get_skill(slug)
                 if sk:
-                    skill_blocks.append(f"### {sk['name']} ({slug})\n{sk['body'][:2000]}")
+                    skill_blocks.append(f"### {sk['name']} ({slug})\n{sk['body'][:700]}")
             if len(skill_blocks) > 1:
                 parts.append("\n".join(skill_blocks))
 
@@ -141,12 +141,24 @@ class AgentRunner:
 
         recalled = await self.memory.recall(bot_id, user_message, limit=5)
         history = await self.db.list_messages(sid, limit=30)
-        compressed = await self.memory.compress_history(bot_id, history, max_keep=16)
+        is_local_mode = (
+            self.cfg_mgr.config.lock_local_llm
+            or (policy_override or bot.get("model_policy")) == "local"
+        )
+        compressed = await self.memory.compress_history(
+            bot_id, history, max_keep=8 if is_local_mode else 16
+        )
 
-        system_prompt = self._build_system_prompt(bot, recalled)
+        extra_sys = "\n\n".join(
+            str(m.get("content") or "").strip()
+            for m in compressed
+            if m.get("role") == "system" and str(m.get("content") or "").strip()
+        )
+        system_prompt = self._build_system_prompt(bot, recalled, extra_context=extra_sys)
         llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in compressed:
-            llm_messages.append({"role": m["role"], "content": m["content"]})
+            if m.get("role") != "system":
+                llm_messages.append({"role": m["role"], "content": m["content"]})
 
         enabled_tools = bot.get("enabled_tools") or []
         tool_schemas = self.tools.get_llm_schemas(enabled_tools)

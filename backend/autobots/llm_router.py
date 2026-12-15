@@ -140,6 +140,7 @@ class LLMRouter:
         media_parts: list[dict[str, Any]] | None = None,
         is_heartbeat: bool = False,
         temperature: float = 0.4,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         provider, model_name = await self.choose_provider(
             policy=policy,
@@ -159,7 +160,15 @@ class LLMRouter:
                             f"Local llama-server could not start automatically: {exc}. "
                             "Select or download a local GGUF model in the Models page."
                         ) from exc
-                return await self._call_local(messages, tools or [], temperature)
+                if max_tokens is None and not is_heartbeat:
+                    return await self._call_local(messages, tools or [], temperature)
+                return await self._call_local(
+                    messages,
+                    tools or [],
+                    temperature,
+                    max_tokens=max_tokens,
+                    disable_thinking=is_heartbeat,
+                )
             return await self._call_gemini(
                 messages, tools or [], model_name, media_parts or [], temperature
             )
@@ -173,7 +182,15 @@ class LLMRouter:
                         messages, tools or [], fallback_model, media_parts or [], temperature
                     )
                 if other == "local" and await self.llama_mgr.is_healthy():
-                    return await self._call_local(messages, tools or [], temperature)
+                    if max_tokens is None and not is_heartbeat:
+                        return await self._call_local(messages, tools or [], temperature)
+                    return await self._call_local(
+                        messages,
+                        tools or [],
+                        temperature,
+                        max_tokens=max_tokens,
+                        disable_thinking=is_heartbeat,
+                    )
             raise
 
     async def _call_local(
@@ -181,15 +198,22 @@ class LLMRouter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         temperature: float,
+        max_tokens: int | None = None,
+        disable_thinking: bool = False,
     ) -> LLMResponse:
         cfg = self.cfg_mgr.config
         url = f"http://{cfg.llama_host}:{cfg.llama_port}/v1/chat/completions"
 
-        openai_messages = []
+        system_chunks: list[str] = []
+        non_system_messages: list[dict[str, Any]] = []
         for m in messages:
             role = m["role"]
-            if role == "tool":
-                openai_messages.append(
+            if role == "system":
+                txt = str(m.get("content") or "").strip()
+                if txt:
+                    system_chunks.append(txt)
+            elif role == "tool":
+                non_system_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": m.get("tool_call_id", "tc_0"),
@@ -197,7 +221,7 @@ class LLMRouter:
                     }
                 )
             elif role == "assistant" and m.get("tool_calls"):
-                openai_messages.append(
+                non_system_messages.append(
                     {
                         "role": "assistant",
                         "content": m.get("content") or "",
@@ -215,13 +239,37 @@ class LLMRouter:
                     }
                 )
             else:
-                openai_messages.append({"role": role, "content": str(m.get("content", ""))})
+                non_system_messages.append({"role": role, "content": str(m.get("content", ""))})
+
+        effective_max_tokens = max_tokens or 1024
+        tools_chars = len(json.dumps(tools)) if tools else 0
+        budget_chars = max(2500, int((cfg.llama_ctx_size - effective_max_tokens) * 3.0) - tools_chars)
+        system_text = "\n\n".join(system_chunks)
+        max_sys_chars = max(1500, budget_chars // 2)
+        if len(system_text) > max_sys_chars:
+            system_text = system_text[:max_sys_chars].rstrip() + "\n...[trimmed]"
+
+        while (
+            len(non_system_messages) > 1
+            and len(system_text) + sum(len(str(m.get("content") or "")) for m in non_system_messages) > budget_chars
+        ):
+            non_system_messages.pop(0)
+            while len(non_system_messages) > 1 and non_system_messages[0].get("role") == "tool":
+                non_system_messages.pop(0)
+
+        openai_messages: list[dict[str, Any]] = []
+        if system_text:
+            openai_messages.append({"role": "system", "content": system_text})
+        openai_messages.extend(non_system_messages)
 
         payload: dict[str, Any] = {
             "model": "local-gguf",
             "messages": openai_messages,
             "temperature": temperature,
+            "max_tokens": effective_max_tokens,
         }
+        if disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         if tools:
             payload["tools"] = [
                 {
@@ -239,7 +287,8 @@ class LLMRouter:
         async with self._local_semaphore:
             async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
                 resp = await client.post(url, json=payload)
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"llama-server HTTP {resp.status_code}: {resp.text[:400]}")
                 data = resp.json()
 
         choice = data["choices"][0]["message"]
