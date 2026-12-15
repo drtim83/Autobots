@@ -66,6 +66,7 @@ class AgentRunner:
         bot: dict[str, Any],
         recalled_memories: list[dict[str, Any]],
         extra_context: str = "",
+        channel: str = "web",
     ) -> str:
         files = bot.get("files") or {}
         parts = [
@@ -102,6 +103,14 @@ class AgentRunner:
                 "instead of claiming you cannot access their computer."
                 " If a tool returns 'Permission denied' or an error (such as missing macOS Accessibility "
                 "permission), DO NOT call the same tool again — stop immediately and explain the exact issue to the user."
+            )
+
+        if channel == "telegram":
+            parts.append(
+                "## Telegram Reply Style\n"
+                "The user is reading on mobile Telegram. Keep every reply short and direct: "
+                "2-4 concise sentences or at most 5 brief bullet points. Lead with the answer or action taken. "
+                "Do not include filler, raw tool JSON, or long filesystem paths unless explicitly asked."
             )
 
         if extra_context:
@@ -156,7 +165,9 @@ class AgentRunner:
             for m in compressed
             if m.get("role") == "system" and str(m.get("content") or "").strip()
         )
-        system_prompt = self._build_system_prompt(bot, recalled, extra_context=extra_sys)
+        system_prompt = self._build_system_prompt(
+            bot, recalled, extra_context=extra_sys, channel=channel
+        )
         llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in compressed:
             if m.get("role") != "system":

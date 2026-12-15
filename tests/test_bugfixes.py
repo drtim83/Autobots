@@ -842,6 +842,118 @@ async def test_mac_applescript_rejects_js_or_osascript_wrapper(tmp_home: Path) -
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_telegram_short_model_name_and_clean_header(tmp_home: Path) -> None:
+    from types import SimpleNamespace
+    from autobots.agent_loop import AgentRunner
+    from autobots.approvals import ApprovalManager
+    from autobots.bot_registry import BotRegistry
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.scheduler import ProactiveScheduler
+    from autobots.swarm import SwarmOrchestrator
+    from autobots.telegram_gateway import TelegramGateway, _short_model_name
+    from autobots.ws_hub import WSHub
+
+    raw_gguf = (
+        "/Users/drtimothytok/.cache/huggingface/hub/models--HauhauCS--Qwen3.5-2B-Uncensored-"
+        "HauhauCS-Aggressive/snapshots/2bcf35c1ebf62c837c12c1aa90b578ff4717e831/"
+        "Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+    )
+    assert _short_model_name(raw_gguf) == "Qwen3.5-2B"
+
+    cfg = ConfigManager(tmp_home)
+    cfg.save_config({"telegram_allowed_user_ids": [12345]})
+    db = Database(tmp_home / "tg_hdr.db")
+    await db.connect()
+    try:
+        ws = WSHub()
+        approvals = ApprovalManager(db, ws)
+        bots = BotRegistry(cfg)
+        skills = CuratedSkillManager(cfg)
+        llama = LlamaManager(cfg)
+        router = LLMRouter(cfg, llama)
+        mem = MemoryManager(db, router)
+        tools = ToolRegistry(cfg, db, mem, approvals)
+        runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, ws)
+
+        async def fake_run_turn(**_kw):
+            return {
+                "session_id": "s1",
+                "bot_id": "optimus",
+                "text": "Calendar is clear.",
+                "model_used": raw_gguf,
+                "provider": "local",
+                "tool_calls": [],
+                "attachments": [],
+            }
+
+        runner.run_turn = fake_run_turn  # type: ignore[method-assign]
+        swarm = SwarmOrchestrator(db, bots, runner, router, ws)
+        sched = ProactiveScheduler(db, bots, runner, llama, ws)
+        gw = TelegramGateway(cfg, bots, runner, swarm, approvals, llama, mem, skills, sched)
+
+        replies: list[str] = []
+
+        class FakeChat:
+            id = 12345
+
+            async def send_action(self, _act: str) -> None:
+                pass
+
+        class FakeMsg:
+            text = "Check today"
+            caption = None
+            photo = None
+            voice = None
+            document = None
+            message_thread_id = None
+
+            async def reply_text(self, txt: str) -> None:
+                replies.append(txt)
+
+        upd = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345),
+            effective_chat=FakeChat(),
+            effective_message=FakeMsg(),
+        )
+        await gw._on_message(upd, None)
+        assert len(replies) == 1
+        assert replies[0] == "🛡️ @optimus\nCalendar is clear."
+        assert "/Users/" not in replies[0]
+    finally:
+        await db.close()
+
+
+def test_agent_loop_telegram_concise_prompt(tmp_home: Path) -> None:
+    from autobots.agent_loop import AgentRunner
+    from autobots.approvals import ApprovalManager
+    from autobots.bot_registry import BotRegistry
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "prompt.db")
+    ws = WSHub()
+    bots = BotRegistry(cfg)
+    llama = LlamaManager(cfg)
+    router = LLMRouter(cfg, llama)
+    mem = MemoryManager(db, router)
+    tools = ToolRegistry(cfg, db, mem, ApprovalManager(db, ws))
+    runner = AgentRunner(cfg, db, bots, CuratedSkillManager(cfg), tools, mem, router, ws)
+    bot = bots.get_bot("optimus")
+    assert bot is not None
+
+    tg_prompt = runner._build_system_prompt(bot, [], channel="telegram")
+    assert "## Telegram Reply Style" in tg_prompt
+    web_prompt = runner._build_system_prompt(bot, [], channel="web")
+    assert "## Telegram Reply Style" not in web_prompt
+
+
+
 
 
 

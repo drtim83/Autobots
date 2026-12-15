@@ -34,6 +34,24 @@ from .swarm import SwarmOrchestrator
 from .voice_transcriber import VoiceTranscriber
 
 
+def _short_model_name(raw: str) -> str:
+    """Turn long local GGUF snapshot paths into a clean, compact model label."""
+    val = (raw or "").strip()
+    if not val:
+        return "local"
+    if "/" in val or "\\" in val:
+        val = Path(val).stem
+    val = re.sub(
+        r"(-(?:Uncensored|Aggressive|HauhauCS|Instruct|Chat|GGUF|Q\d+[_A-Z0-9]*|F16|BF16))+$",
+        "",
+        val,
+        flags=re.IGNORECASE,
+    )
+    val = re.sub(r"-Uncensored.*", "", val, flags=re.IGNORECASE)
+    val = val.strip("-_ ") or Path(raw).stem
+    return val[:24]
+
+
 def _chunk_text(text: str, limit: int = 3900) -> list[str]:
     if len(text) <= limit:
         return [text]
@@ -233,8 +251,8 @@ class TelegramGateway:
             f"⚠️ Approval Requested by @{record['bot_id']}\n"
             f"ID: {record['id']}\n"
             f"Tool: {record['tool_name']}\n"
-            f"Reason: {record['reason']}\n"
-            f"Args: {record['arguments_json'][:700]}"
+            f"Reason: {str(record['reason'])[:160]}\n"
+            f"Args: {str(record['arguments_json'])[:220]}"
         )
         for tid in targets:
             if not tid:
@@ -641,7 +659,8 @@ class TelegramGateway:
                 channel="telegram",
                 external_ref=str(update.effective_chat.id if update.effective_chat else "tg"),
             )
-            for chunk in _chunk_text(f"🤖 @{bot_id} ({res['model_used']}):\n{res['text']}"):
+            short_model = _short_model_name(res["model_used"])
+            for chunk in _chunk_text(f"🤖 @{bot_id} ({short_model}):\n{res['text']}"):
                 await msg.reply_text(chunk)
         except Exception as exc:
             await msg.reply_text(f"Error: {exc}")
@@ -814,7 +833,9 @@ class TelegramGateway:
                 external_ref=f"{chat.id}:{getattr(msg, 'message_thread_id', '')}",
                 media_parts=media_parts or None,
             )
-            header = f"[{bot_id} · {res['model_used']}]\n{voice_prefix}"
+            bot_obj = self.bots.get_bot(bot_id)
+            avatar = (bot_obj.get("avatar") if bot_obj else None) or "🤖"
+            header = f"{avatar} @{bot_id}\n{voice_prefix}"
             for idx, chunk in enumerate(_chunk_text(header + res["text"])):
                 await msg.reply_text(chunk if idx == 0 else chunk)
             for att in res.get("attachments") or []:
