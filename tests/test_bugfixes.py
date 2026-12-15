@@ -536,5 +536,312 @@ async def test_local_llm_coalesces_multiple_system_messages_and_sets_max_tokens(
     assert len(trimmed_msgs) == 2
 
 
+@pytest.mark.asyncio
+async def test_telegram_concurrent_updates_and_approval_callback(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    import autobots.telegram_gateway as tg_mod
+    from autobots.approvals import ApprovalManager
+    from autobots.bot_registry import BotRegistry
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.scheduler import ProactiveScheduler
+    from autobots.swarm import SwarmOrchestrator
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    cfg.save_config({"telegram_allowed_user_ids": [12345]})
+    cfg.set_secrets({"TELEGRAM_BOT_TOKEN": "123:fake"})
+    db = Database(tmp_home / "tg_conc.db")
+    await db.connect()
+    try:
+        ws = WSHub()
+        approvals = ApprovalManager(db, ws)
+        bots = BotRegistry(cfg)
+        skills = CuratedSkillManager(cfg)
+        llama = LlamaManager(cfg)
+        router = LLMRouter(cfg, llama)
+        mem = MemoryManager(db, router)
+        tools = ToolRegistry(cfg, db, mem, approvals)
+        from autobots.agent_loop import AgentRunner
+
+        runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, ws)
+        swarm = SwarmOrchestrator(db, bots, runner, router, ws)
+        sched = ProactiveScheduler(db, bots, runner, llama, ws)
+        gw = tg_mod.TelegramGateway(cfg, bots, runner, swarm, approvals, llama, mem, skills, sched)
+
+        concurrent_flags: list[bool] = []
+
+        class FakeUpdater:
+            running = False
+
+            async def start_polling(self, **_kw):
+                self.running = True
+
+            async def stop(self):
+                self.running = False
+
+        class FakeApp:
+            def __init__(self) -> None:
+                self.bot = SimpleNamespace(
+                    get_me=lambda: asyncio.sleep(0, result=SimpleNamespace(username="autobots_test_bot")),
+                    send_message=lambda **_kw: asyncio.sleep(0),
+                )
+                self.updater = FakeUpdater()
+
+            def add_handler(self, _h) -> None:
+                pass
+
+            async def initialize(self) -> None:
+                pass
+
+            async def start(self) -> None:
+                pass
+
+            async def stop(self) -> None:
+                pass
+
+            async def shutdown(self) -> None:
+                pass
+
+        class FakeBuilder:
+            def token(self, _t: str):
+                return self
+
+            def concurrent_updates(self, val: bool):
+                concurrent_flags.append(val)
+                return self
+
+            def build(self):
+                return FakeApp()
+
+        monkeypatch.setattr(tg_mod.Application, "builder", staticmethod(lambda: FakeBuilder()))
+        await gw.start()
+        assert concurrent_flags == [True]
+
+        # Live waiter resolution via _on_callback while awaiting request_approval
+        wait_task = asyncio.create_task(
+            approvals.request_approval("optimus", "s1", "mac_applescript", {"script": "beep"}, "Test beep")
+        )
+        await asyncio.sleep(0.05)
+        pending = await approvals.list_approvals(status="pending")
+        assert len(pending) == 1
+        aid = pending[0]["id"]
+
+        answers: list[str] = []
+        edits: list[str] = []
+
+        class FakeQuery:
+            data = f"approve:{aid}"
+
+            async def answer(self, text: str = "", **_kw) -> None:
+                answers.append(text)
+
+            async def edit_message_text(self, text: str) -> None:
+                edits.append(text)
+
+        upd = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345),
+            effective_chat=SimpleNamespace(id=12345),
+            callback_query=FakeQuery(),
+        )
+        await gw._on_callback(upd, None)
+        assert await asyncio.wait_for(wait_task, timeout=2.0) is True
+        assert any("Approved" in a for a in answers)
+        assert any("Approved" in e for e in edits)
+
+        # Second click on already-resolved approval must not error
+        await gw._on_callback(upd, None)
+        assert any("already approved" in e for e in edits)
+        await gw.stop()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_telegram_text_reply_resolves_pending_approval(tmp_home: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from autobots.approvals import ApprovalManager
+    from autobots.bot_registry import BotRegistry
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.scheduler import ProactiveScheduler
+    from autobots.swarm import SwarmOrchestrator
+    from autobots.telegram_gateway import TelegramGateway
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    cfg.save_config({"telegram_allowed_user_ids": [12345]})
+    db = Database(tmp_home / "tg_text_apr.db")
+    await db.connect()
+    try:
+        ws = WSHub()
+        approvals = ApprovalManager(db, ws)
+        bots = BotRegistry(cfg)
+        skills = CuratedSkillManager(cfg)
+        llama = LlamaManager(cfg)
+        router = LLMRouter(cfg, llama)
+        mem = MemoryManager(db, router)
+        tools = ToolRegistry(cfg, db, mem, approvals)
+        from autobots.agent_loop import AgentRunner
+
+        runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, ws)
+        runner_called = False
+
+        async def fail_if_called(*_a, **_kw):
+            nonlocal runner_called
+            runner_called = True
+            raise AssertionError("runner.run_turn should not be called on text approval")
+
+        runner.run_turn = fail_if_called  # type: ignore[method-assign]
+        swarm = SwarmOrchestrator(db, bots, runner, router, ws)
+        sched = ProactiveScheduler(db, bots, runner, llama, ws)
+        gw = TelegramGateway(cfg, bots, runner, swarm, approvals, llama, mem, skills, sched)
+
+        wait_task = asyncio.create_task(
+            approvals.request_approval("optimus", "s1", "shell_exec", {"command": "ls"}, "List files")
+        )
+        await asyncio.sleep(0.05)
+
+        replies: list[str] = []
+
+        class FakeMsg:
+            text = "Approve"
+            caption = None
+            photo = None
+            voice = None
+            document = None
+            reply_to_message = None
+
+            async def reply_text(self, txt: str) -> None:
+                replies.append(txt)
+
+        upd = SimpleNamespace(
+            effective_user=SimpleNamespace(id=12345),
+            effective_chat=SimpleNamespace(id=12345),
+            effective_message=FakeMsg(),
+        )
+        await gw._on_message(upd, None)
+        assert await asyncio.wait_for(wait_task, timeout=2.0) is True
+        assert not runner_called
+        assert any("Approved" in r for r in replies)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_mac_type_in_app_accessibility_denied_breaks_loop(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from autobots.agent_loop import AgentRunner
+    from autobots.approvals import ApprovalManager
+    from autobots.bot_registry import BotRegistry
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.llm_router import LLMResponse, ToolCallRequest
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "ax.db")
+    await db.connect()
+    try:
+        ws = WSHub()
+        approvals = ApprovalManager(db, ws)
+        bots = BotRegistry(cfg)
+        skills = CuratedSkillManager(cfg)
+        llama = LlamaManager(cfg)
+        router = LLMRouter(cfg, llama)
+        mem = MemoryManager(db, router)
+        tools = ToolRegistry(cfg, db, mem, approvals)
+
+        async def fake_exec(*cmd, **_kw):
+            prog = cmd[0]
+            p = MagicMock()
+            if prog == "osascript":
+                p.returncode = 1
+                p.communicate = lambda **_k: asyncio.sleep(
+                    0, result=(b"", b"System Events got an error: Autobots is not allowed assistive access. (-1719)")
+                )
+            else:
+                p.returncode = 0
+                p.communicate = lambda **_k: asyncio.sleep(0, result=(b"", b""))
+            return p
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=tmp_home)
+        status, out = await tools.execute(
+            "mac_type_in_app", {"app_name": "Antigravity", "text": "Done"}, ctx
+        )
+        assert status == "denied"
+        assert "Accessibility permission" in out
+
+        # Now verify AgentRunner breaks immediately on the second failed call instead of looping 8 times
+        call_count = 0
+
+        async def always_repeat_type(**_kw):
+            nonlocal call_count
+            call_count += 1
+            return LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCallRequest(id=f"tc_{call_count}", name="mac_type_in_app", arguments={"app_name": "Antigravity", "text": "Done"})
+                ],
+                model_used="local",
+                provider="local",
+            )
+
+        router.chat = always_repeat_type  # type: ignore[method-assign]
+        runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, ws)
+        res = await runner.run_turn("optimus", "Type Done into Antigravity", max_iterations=8)
+        assert call_count == 2
+        assert "Reached maximum tool iterations" not in res["text"]
+        assert "Accessibility permission" in res["text"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_mac_applescript_rejects_js_or_osascript_wrapper(tmp_home: Path) -> None:
+    from autobots.approvals import ApprovalManager
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "osa_guard.db")
+    await db.connect()
+    try:
+        approvals = ApprovalManager(db, WSHub())
+        called = False
+
+        async def fail_if_requested(*_a, **_kw):
+            nonlocal called
+            called = True
+            return True
+
+        approvals.request_approval = fail_if_requested  # type: ignore[method-assign]
+        reg = ToolRegistry(cfg, db, MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))), approvals)
+        ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=tmp_home)
+        status, out = await reg.execute(
+            "mac_applescript",
+            {"script": 'try {\n  osascript -e "tell application \\"Antigravity\\" to show status"\n} catch {\n}'},
+            ctx,
+        )
+        assert status == "error"
+        assert "Invalid AppleScript syntax" in out
+        assert not called
+    finally:
+        await db.close()
+
+
+
 
 

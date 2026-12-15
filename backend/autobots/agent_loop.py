@@ -100,6 +100,8 @@ class AgentRunner:
                 + ". When the user asks to open a Mac app, type a prompt into an app, run a command, "
                 "search the web, or manage files/memory, ALWAYS invoke the appropriate tool directly "
                 "instead of claiming you cannot access their computer."
+                " If a tool returns 'Permission denied' or an error (such as missing macOS Accessibility "
+                "permission), DO NOT call the same tool again — stop immediately and explain the exact issue to the user."
             )
 
         if extra_context:
@@ -189,6 +191,8 @@ class AgentRunner:
         tool_trace: list[dict[str, Any]] = []
         attachments: list[dict[str, str]] = []
         seen_attach: set[str] = set()
+        failed_call_counts: dict[str, int] = {}
+        last_permission_error = ""
         final_text = ""
         model_used = ""
         provider_used = ""
@@ -221,6 +225,7 @@ class AgentRunner:
                 }
             )
 
+            break_outer = False
             for tc in resp.tool_calls:
                 await self.ws_hub.broadcast(
                     "tool_call",
@@ -256,11 +261,24 @@ class AgentRunner:
                         "content": out,
                     }
                 )
+                if status in ("denied", "error"):
+                    sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, default=str)}"
+                    failed_call_counts[sig] = failed_call_counts.get(sig, 0) + 1
+                    is_ax_err = tc.name == "mac_type_in_app" and "accessibility permission" in out.lower()
+                    if failed_call_counts[sig] >= 2 or (is_ax_err and last_permission_error):
+                        final_text = out
+                        break_outer = True
+                        break
+                    if is_ax_err:
+                        last_permission_error = out
+            if break_outer:
+                break
         else:
-            final_text = (
-                "Reached maximum tool iterations. Summary of last actions:\n"
-                + json.dumps(tool_trace[-3:], indent=2)
-            )
+            summary_lines = [
+                f"• {entry['tool']} [{entry['status']}]: {str(entry['output'])[:250]}"
+                for entry in tool_trace[-3:]
+            ]
+            final_text = "Reached maximum tool iterations. Summary of last actions:\n" + "\n".join(summary_lines)
 
         cleaned_text, inline_att = extract_attachments(final_text)
         for att in inline_att:

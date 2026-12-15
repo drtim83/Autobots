@@ -384,11 +384,15 @@ class ToolRegistry:
                 "source": "curated",
                 "category": "macOS",
                 "risk_level": "requires_approval",
-                "description": "Run a custom AppleScript via osascript on macOS (requests user approval first).",
+                "description": (
+                    "Run pure macOS AppleScript via osascript (requests user approval first). "
+                    "Pass ONLY raw AppleScript syntax (e.g. 'tell application \"Safari\" to get URL of front document') "
+                    "— NEVER wrap in bash 'osascript -e' or JavaScript 'try { ... } catch'."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "script": {"type": "string", "description": "AppleScript source to execute with osascript."},
+                        "script": {"type": "string", "description": "Pure AppleScript source to execute with osascript."},
                     },
                     "required": ["script"],
                 },
@@ -927,13 +931,23 @@ class ToolRegistry:
             if osa_proc.returncode != 0:
                 err_txt = (osa_err or osa_out).decode(errors="replace").strip()
                 low_err = err_txt.lower()
-                if any(tok in low_err for tok in ("-1719", "1002", "not allowed assistive access", "not allowed to send keystrokes")):
-                    return (
-                        f"Opened '{resolved_name}', but macOS blocked typing keystrokes because Accessibility permission "
-                        "is not granted yet. Enable Autobots (and python3/Terminal if running from CLI) in "
-                        "System Settings → Privacy & Security → Accessibility, then try again."
+                if any(
+                    tok in low_err
+                    for tok in (
+                        "-1719",
+                        "1002",
+                        "not allowed assistive access",
+                        "not allowed to send keystrokes",
+                        "osascript is not allowed",
                     )
-                return f"Opened '{resolved_name}', but osascript keystroke step failed: {err_txt}"
+                ):
+                    raise PermissionError(
+                        f"Opened '{resolved_name}', but macOS blocked typing keystrokes because Accessibility permission "
+                        "is not granted yet. Enable (or toggle OFF and back ON) Autobots in "
+                        "System Settings → Privacy & Security → Accessibility, then try again. "
+                        "Do NOT retry mac_type_in_app until Accessibility permission is enabled."
+                    )
+                raise RuntimeError(f"Opened '{resolved_name}', but osascript keystroke step failed: {err_txt}")
             return (
                 f"Opened '{resolved_name}' and pasted text"
                 + (" and pressed Enter." if press_enter else ".")
@@ -943,6 +957,11 @@ class ToolRegistry:
             script = str(args.get("script", "")).strip()
             if not script:
                 return "Empty AppleScript."
+            if re.search(r"osascript\s+-e|^\s*#!/bin/|try\s*\{|\}\s*catch\b", script, re.IGNORECASE | re.MULTILINE):
+                raise ValueError(
+                    "Invalid AppleScript syntax: pass raw AppleScript only "
+                    "(not bash 'osascript -e' or JavaScript 'try { ... } catch')."
+                )
             for pat in DANGEROUS_SHELL_PATTERNS:
                 if re.search(pat, script, re.IGNORECASE):
                     raise PermissionError(f"Blocked dangerous script matching policy: {pat}")

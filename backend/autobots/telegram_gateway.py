@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 import secrets
 from datetime import datetime
 from pathlib import Path
@@ -136,7 +137,7 @@ class TelegramGateway:
             return
         await self.stop()
         try:
-            app = Application.builder().token(token).build()
+            app = Application.builder().token(token).concurrent_updates(True).build()
             app.add_handler(CommandHandler("start", self._cmd_start))
             app.add_handler(CommandHandler("help", self._cmd_help))
             app.add_handler(CommandHandler("pair", self._cmd_pair))
@@ -230,6 +231,7 @@ class TelegramGateway:
         )
         msg = (
             f"⚠️ Approval Requested by @{record['bot_id']}\n"
+            f"ID: {record['id']}\n"
             f"Tool: {record['tool_name']}\n"
             f"Reason: {record['reason']}\n"
             f"Args: {record['arguments_json'][:700]}"
@@ -686,17 +688,30 @@ class TelegramGateway:
         q = update.callback_query
         if not q or not q.data:
             return
-        await q.answer()
         if q.data.startswith(("approve:", "deny:")):
             action, aid = q.data.split(":", 1)
             approved = action == "approve"
             try:
-                await self.approvals.resolve(aid, approved=approved, resolved_by="telegram")
+                existing = await self.approvals.db.fetchone(
+                    "SELECT * FROM approvals WHERE id = ?", (aid,)
+                )
+                if existing and existing.get("status") != "pending":
+                    await q.answer(f"Already {existing['status']}.")
+                    await q.edit_message_text(
+                        f"ℹ️ Approval {aid} was already {existing['status']} "
+                        f"(via {existing.get('resolved_by') or 'system'})."
+                    )
+                    return
+                updated = await self.approvals.resolve(aid, approved=approved, resolved_by="telegram")
+                await q.answer("✅ Approved!" if approved else "❌ Denied")
                 await q.edit_message_text(
-                    f"{'✅ Approved' if approved else '❌ Denied'} ({aid}) via Telegram."
+                    f"{'✅ Approved' if approved else '❌ Denied'} {updated.get('tool_name', '')} ({aid}) via Telegram."
                 )
             except Exception as exc:
+                await q.answer(f"Approval error: {exc}", show_alert=True)
                 await q.edit_message_text(f"Approval error: {exc}")
+        else:
+            await q.answer()
 
     async def _on_message(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
@@ -763,6 +778,29 @@ class TelegramGateway:
 
         if not raw_text.strip():
             return
+
+        if not msg.photo and not msg.voice and not msg.document:
+            low = raw_text.strip().lower()
+            if low in {"approve", "approved", "yes", "allow", "deny", "denied", "no", "reject"}:
+                pending = await self.approvals.list_approvals(status="pending", limit=5)
+                if pending:
+                    target = None
+                    reply_txt = getattr(getattr(msg, "reply_to_message", None), "text", "") or ""
+                    m_id = re.search(r"apr_[a-f0-9]+", reply_txt)
+                    if m_id:
+                        aid = m_id.group(0)
+                        target = next((p for p in pending if p.get("id") == aid), None)
+                    elif len(pending) == 1:
+                        target = pending[0]
+                    if target is not None:
+                        approved = low in {"approve", "approved", "yes", "allow"}
+                        await self.approvals.resolve(
+                            target["id"], approved=approved, resolved_by="telegram"
+                        )
+                        await msg.reply_text(
+                            f"{'✅ Approved' if approved else '❌ Denied'} {target.get('tool_name', '')} ({target['id']}) via Telegram."
+                        )
+                        return
 
         bot_id, cleaned_text = self._resolve_target_bot(
             chat.id, getattr(msg, "message_thread_id", None), raw_text
