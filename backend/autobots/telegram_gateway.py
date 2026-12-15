@@ -30,6 +30,7 @@ from .library.curated_skills import CuratedSkillManager
 from .llama_manager import LlamaManager
 from .macos_service import MacServiceManager
 from .memory import MemoryManager
+from .microsoft_workspace import MicrosoftWorkspaceClient
 from .scheduler import ProactiveScheduler
 from .swarm import SwarmOrchestrator
 from .voice_transcriber import VoiceTranscriber
@@ -87,6 +88,7 @@ class TelegramGateway:
         mac_service: MacServiceManager | None = None,
         gmail_watcher: GmailWatcher | None = None,
         google_workspace: GoogleWorkspaceClient | None = None,
+        microsoft_workspace: MicrosoftWorkspaceClient | None = None,
         voice_transcriber: VoiceTranscriber | None = None,
     ) -> None:
         self.cfg_mgr = cfg_mgr
@@ -101,6 +103,7 @@ class TelegramGateway:
         self.mac_service = mac_service
         self.gmail_watcher = gmail_watcher
         self.google_workspace = google_workspace
+        self.microsoft_workspace = microsoft_workspace
         self.voice_transcriber = voice_transcriber
 
         self._app: Application | None = None
@@ -172,6 +175,7 @@ class TelegramGateway:
             app.add_handler(CommandHandler("awake", self._cmd_awake))
             app.add_handler(CommandHandler("gmail", self._cmd_gmail))
             app.add_handler(CommandHandler("google", self._cmd_google))
+            app.add_handler(CommandHandler("outlook", self._cmd_outlook))
             app.add_handler(CommandHandler("status", self._cmd_status))
             app.add_handler(CommandHandler("swarm", self._cmd_swarm))
             app.add_handler(CommandHandler("swarm_status", self._cmd_swarm_status))
@@ -336,6 +340,7 @@ class TelegramGateway:
             "• /awake <on|off> — Toggle Mac caffeinate keep-awake\n"
             "• /gmail [recruiter|otp|all] — Check recent recruiter/ATS emails\n"
             "• /google — Check or connect Google Workspace (Gmail/Calendar/Drive)\n"
+            "• /outlook — Check or connect Outlook & UTP email/calendar\n"
             "• /status — System RAM, llama-server & fleet status\n"
             "• /swarm <goal> — Launch multi-agent Coordinator + Workers\n"
             "• /swarm_status [run_id] — Inspect swarm runs\n"
@@ -586,6 +591,43 @@ class TelegramGateway:
             return
         await msg.reply_text(
             f"🔐 Google OAuth client secret ready!\nOpen this link on your Mac to sign in once:\n{st['oauth_start_url']}"
+        )
+
+    async def _cmd_outlook(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        if not msg:
+            return
+        if self.microsoft_workspace is None:
+            await msg.reply_text("Microsoft Workspace client unavailable.")
+            return
+        st = self.microsoft_workspace.status()
+        accts = st.get("accounts") or {}
+        connected_lines = [
+            f"• {k}: {v.get('email') or 'connected'}"
+            for k, v in accts.items()
+            if v.get("connected")
+        ]
+        if connected_lines:
+            await msg.reply_text(
+                "✅ Microsoft Graph Connected:\n"
+                + "\n".join(connected_lines)
+                + f"\n\nAdd/re-link Outlook: {st['oauth_urls']['outlook']}\nAdd/re-link UTP: {st['oauth_urls']['utp']}"
+            )
+            return
+        desk = "installed (desktop fallback active for Legacy Outlook / Apple Mail)" if st["desktop_outlook_installed"] else "not installed"
+        if not st["client_configured"]:
+            await msg.reply_text(
+                f"📧 Microsoft Outlook desktop: {desk}\n"
+                f"To enable Cloud Graph OAuth (works on Mac + Oracle Cloud), configure your free Azure Client ID first:\n"
+                f"{st['oauth_urls']['outlook']}"
+            )
+            return
+        await msg.reply_text(
+            f"🔐 Azure OAuth Client ready!\n"
+            f"Sign in Outlook: {st['oauth_urls']['outlook']}\n"
+            f"Sign in UTP: {st['oauth_urls']['utp']}"
         )
 
     async def _cmd_gmail(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -23,6 +23,7 @@ from ..db import Database, new_id, utc_now
 from ..gmail_watcher import GmailWatcher
 from ..google_workspace import GoogleWorkspaceClient
 from ..memory import MemoryManager
+from ..microsoft_workspace import MicrosoftWorkspaceClient
 
 
 _BROWSER_UA = (
@@ -132,6 +133,7 @@ class ToolRegistry:
         approval_mgr: ApprovalManager,
         gmail_watcher: GmailWatcher | None = None,
         google_workspace: GoogleWorkspaceClient | None = None,
+        microsoft_workspace: MicrosoftWorkspaceClient | None = None,
     ) -> None:
         self.cfg_mgr = cfg_mgr
         self.db = db
@@ -139,6 +141,7 @@ class ToolRegistry:
         self.approval_mgr = approval_mgr
         self.gmail_watcher = gmail_watcher
         self.google_workspace = google_workspace
+        self.microsoft_workspace = microsoft_workspace
         self._builtin_specs = self._build_builtin_specs()
 
     def _build_builtin_specs(self) -> list[dict[str, Any]]:
@@ -577,6 +580,48 @@ class ToolRegistry:
                         "presentation_id": {"type": "string", "description": "Google Slides presentation ID."},
                     },
                     "required": ["presentation_id"],
+                },
+            },
+            {
+                "name": "ms_mail",
+                "source": "curated",
+                "category": "Microsoft / Outlook & UTP",
+                "risk_level": "requires_approval",
+                "description": "List, search, read, draft, or send Microsoft Outlook & UTP (@utp.edu.my) emails (sending requires approval; falls back to Mac Outlook/Mail if Graph isn't connected).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "account": {"type": "string", "description": "One of: all, utp, outlook (default 'all')."},
+                        "action": {"type": "string", "description": "One of: list, search, read, draft, send (default 'list')."},
+                        "query": {"type": "string", "description": "Search keyword for 'search'."},
+                        "message_id": {"type": "string", "description": "Message ID for 'read'."},
+                        "to": {"type": "string", "description": "Recipient email for 'draft' or 'send'."},
+                        "subject": {"type": "string", "description": "Subject for 'draft' or 'send'."},
+                        "body": {"type": "string", "description": "Body text for 'draft' or 'send'."},
+                        "limit": {"type": "integer", "description": "Max emails to return (default 8)."},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "ms_calendar",
+                "source": "curated",
+                "category": "Microsoft / Outlook & UTP",
+                "risk_level": "requires_approval",
+                "description": "List upcoming events or create events on Outlook / UTP (@utp.edu.my) Calendar (creating requires approval).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "account": {"type": "string", "description": "One of: all, utp, outlook (default 'all')."},
+                        "action": {"type": "string", "description": "One of: agenda, create_event (default 'agenda')."},
+                        "days": {"type": "integer", "description": "Lookahead days for 'agenda' (default 7)."},
+                        "summary": {"type": "string", "description": "Event title for 'create_event'."},
+                        "start_iso": {"type": "string", "description": "Start ISO datetime (e.g. '2026-12-16T10:00:00')."},
+                        "end_iso": {"type": "string", "description": "End ISO datetime."},
+                        "description": {"type": "string", "description": "Optional description."},
+                        "location": {"type": "string", "description": "Optional location/Teams link."},
+                    },
+                    "required": ["action"],
                 },
             },
         ]
@@ -1462,5 +1507,77 @@ class ToolRegistry:
                 if not pid:
                     return "Missing presentation_id."
                 return await gws.slides_read(pid)
+
+        if name in ("ms_mail", "ms_calendar"):
+            ms = self.microsoft_workspace
+            if not ms:
+                return "Microsoft Workspace client unavailable."
+            acct = str(args.get("account") or "all").strip().lower()
+            action = str(args.get("action") or "").strip().lower()
+
+            if name == "ms_mail":
+                if action in ("", "list", "search"):
+                    return await ms.mail_list(
+                        account=acct,
+                        query=str(args.get("query") or ""),
+                        limit=int(args.get("limit") or 8),
+                    )
+                if action == "read":
+                    mid = str(args.get("message_id") or "").strip()
+                    if not mid:
+                        return "Missing message_id."
+                    return await ms.mail_read(acct, mid)
+                if action == "draft":
+                    return await ms.mail_draft(
+                        account=acct,
+                        to=str(args.get("to") or ""),
+                        subject=str(args.get("subject") or ""),
+                        body=str(args.get("body") or ""),
+                    )
+                if action == "send":
+                    to = str(args.get("to") or "").strip()
+                    subj = str(args.get("subject") or "").strip()
+                    body = str(args.get("body") or "")
+                    target_acct = "utp" if "utp" in acct else ("outlook" if acct == "all" else acct)
+                    ok = await self.approval_mgr.request_approval(
+                        ctx.bot_id,
+                        ctx.session_id,
+                        "ms_mail",
+                        {"account": target_acct, "action": "send", "to": to, "subject": subj, "body": body[:300]},
+                        f"Send {target_acct.upper()} email to {to}: {subj[:80]}",
+                    )
+                    if not ok:
+                        raise PermissionError("User denied ms_mail send.")
+                    return await ms.mail_send(target_acct, to=to, subject=subj, body=body)
+                return f"Unknown ms_mail action '{action}'."
+
+            if name == "ms_calendar":
+                if action in ("", "agenda"):
+                    return await ms.calendar_agenda(account=acct, days=int(args.get("days") or 7))
+                if action == "create_event":
+                    summary = str(args.get("summary") or "").strip()
+                    start_iso = str(args.get("start_iso") or "").strip()
+                    end_iso = str(args.get("end_iso") or "").strip()
+                    if not (summary and start_iso and end_iso):
+                        return "create_event requires summary, start_iso, and end_iso."
+                    target_acct = "utp" if "utp" in acct else ("outlook" if acct == "all" else acct)
+                    ok = await self.approval_mgr.request_approval(
+                        ctx.bot_id,
+                        ctx.session_id,
+                        "ms_calendar",
+                        {"account": target_acct, "summary": summary, "start_iso": start_iso, "end_iso": end_iso},
+                        f"Create {target_acct.upper()} calendar event: {summary} ({start_iso})",
+                    )
+                    if not ok:
+                        raise PermissionError("User denied ms_calendar create_event.")
+                    return await ms.calendar_create(
+                        target_acct,
+                        summary=summary,
+                        start_iso=start_iso,
+                        end_iso=end_iso,
+                        body=str(args.get("description") or ""),
+                        location=str(args.get("location") or ""),
+                    )
+                return f"Unknown ms_calendar action '{action}'."
 
         raise KeyError(f"Unknown tool: {name}")

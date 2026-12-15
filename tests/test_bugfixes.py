@@ -1398,6 +1398,164 @@ async def test_google_workspace_tools_and_approval_gates(
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_microsoft_workspace_multi_account_oauth_and_refresh(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import time
+    import urllib.parse
+    import httpx
+    from fastapi.testclient import TestClient
+    from autobots.microsoft_workspace import MicrosoftWorkspaceClient
+    from autobots.server import create_app
+
+    cfg = ConfigManager(tmp_home)
+    ms = MicrosoftWorkspaceClient(cfg)
+    ms.save_client_config("azure-cid-123", tenant="common")
+
+    url_out = ms.build_auth_url("http://127.0.0.1:8787/api/microsoft/oauth/callback", account="outlook")
+    url_utp = ms.build_auth_url("http://127.0.0.1:8787/api/microsoft/oauth/callback", account="utp")
+    state_out = urllib.parse.parse_qs(urllib.parse.urlparse(url_out).query)["state"][0]
+    state_utp = urllib.parse.parse_qs(urllib.parse.urlparse(url_utp).query)["state"][0]
+
+    class FakeResp:
+        def __init__(self, code: int, payload: dict) -> None:
+            self.status_code = code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+        async def post(self, _url: str, data: dict):
+            if data.get("grant_type") == "authorization_code":
+                v = data["code"]
+                return FakeResp(200, {"access_token": f"tok_{v}", "refresh_token": f"ref_{v}", "expires_in": 3600})
+            if data.get("grant_type") == "refresh_token":
+                return FakeResp(200, {"access_token": "tok_refreshed_utp", "expires_in": 3600})
+            return FakeResp(400, {"error": "bad"})
+
+        async def get(self, _url: str, headers=None):
+            tok = (headers or {}).get("Authorization", "")
+            email_val = "timothy@utp.edu.my" if "code_utp" in tok else "timothy@outlook.com"
+            return FakeResp(200, {"mail": email_val})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    r1 = await ms.exchange_code("code_out", state_out)
+    r2 = await ms.exchange_code("code_utp", state_utp)
+    assert r1["account"] == "outlook" and r1["email"] == "timothy@outlook.com"
+    assert r2["account"] == "utp" and r2["email"] == "timothy@utp.edu.my"
+    assert set(ms.connected_accounts()) == {"outlook", "utp"}
+
+    # Force expiry on UTP account and verify refresh
+    toks = json.loads(ms.tokens_path.read_text(encoding="utf-8"))
+    toks["accounts"]["utp"]["expires_at"] = time.time() - 5
+    ms.tokens_path.write_text(json.dumps(toks), encoding="utf-8")
+    assert await ms.get_access_token("utp") == "tok_refreshed_utp"
+
+    app = create_app(tmp_home)
+    with TestClient(app) as tc:
+        st_resp = tc.get("/api/microsoft/status")
+        assert st_resp.status_code == 200
+        assert st_resp.json()["client_configured"] is True
+        assert st_resp.json()["accounts"]["utp"]["connected"] is True
+
+
+@pytest.mark.asyncio
+async def test_microsoft_tools_graph_approval_and_desktop_fallback(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from autobots.approvals import ApprovalManager
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.microsoft_workspace import MicrosoftWorkspaceClient
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    ms = MicrosoftWorkspaceClient(cfg)
+    db = Database(tmp_home / "ms_tools.db")
+    await db.connect()
+    try:
+        approvals = ApprovalManager(db, WSHub())
+        reg = ToolRegistry(
+            cfg,
+            db,
+            MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))),
+            approvals,
+            microsoft_workspace=ms,
+        )
+        ctx = ToolExecutionContext(bot_id="ratchet", session_id="s1", sandbox_dir=tmp_home)
+
+        # Desktop fallback path when no Graph OAuth tokens exist
+        async def fake_osa(script: str, timeout: float = 15.0):
+            if "calendar event" in script:
+                return 0, "UTP Faculty Sync — tomorrow 10 AM", ""
+            return 0, "[utp] FYP Defense — dean@utp.edu.my (today)", ""
+
+        monkeypatch.setattr(ms, "_run_osascript", fake_osa)
+        s, out = await reg.execute("ms_mail", {"account": "utp", "action": "list"}, ctx)
+        assert s == "ok" and "FYP Defense" in out
+        s, out = await reg.execute("ms_calendar", {"account": "utp", "action": "agenda"}, ctx)
+        assert s == "ok" and "UTP Faculty Sync" in out
+
+        # Connect Graph tokens & test Graph path + approval gate
+        ms.save_client_config("cid")
+        ms.tokens_path.write_text(
+            json.dumps(
+                {
+                    "accounts": {
+                        "utp": {"email": "timothy@utp.edu.my", "access_token": "t1", "refresh_token": "r1", "expires_at": 9999999999}
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        async def fake_graph(account, method, path, **_kw):
+            if "/me/messages" in path and method == "GET":
+                return {"value": [{"id": "gm1", "subject": "UTP Senate", "from": {"emailAddress": {"address": "senate@utp.edu.my"}}, "receivedDateTime": "2026-12-16", "bodyPreview": "Agenda attached"}]}
+            if "/me/calendarView" in path:
+                return {"value": [{"id": "ce1", "subject": "Outlook Demo", "start": {"dateTime": "2026-12-16T14:00:00"}, "location": {"displayName": "Teams"}}]}
+            if "/me/events" in path and method == "POST":
+                return {"id": "ce_new"}
+            return {}
+
+        monkeypatch.setattr(ms, "_graph_req", fake_graph)
+        apr_calls: list[str] = []
+
+        async def fake_approve(_b, _s, tname, _a, _r):
+            apr_calls.append(tname)
+            return tname == "ms_calendar"
+
+        approvals.request_approval = fake_approve  # type: ignore[method-assign]
+
+        s, out = await reg.execute("ms_mail", {"account": "utp", "action": "list"}, ctx)
+        assert s == "ok" and "UTP Senate" in out
+        s, _ = await reg.execute("ms_mail", {"account": "utp", "action": "send", "to": "x@y.com", "subject": "Hi", "body": "Body"}, ctx)
+        assert s == "denied"
+        s, out = await reg.execute("ms_calendar", {"account": "utp", "action": "agenda"}, ctx)
+        assert s == "ok" and "Outlook Demo" in out
+        s, out = await reg.execute("ms_calendar", {"account": "utp", "action": "create_event", "summary": "Sync", "start_iso": "2026-12-16T15:00:00", "end_iso": "2026-12-16T16:00:00"}, ctx)
+        assert s == "ok" and "Created [utp] event" in out
+        assert apr_calls == ["ms_mail", "ms_calendar"]
+    finally:
+        await db.close()
+
+
+
 
 
 

@@ -28,6 +28,7 @@ from .llama_manager import LlamaManager
 from .llm_router import LLMRouter
 from .macos_service import MacServiceManager
 from .memory import MemoryManager
+from .microsoft_workspace import MicrosoftWorkspaceClient
 from .prerequisites import PrerequisiteManager
 from .scheduler import ProactiveScheduler
 from .swarm import SwarmOrchestrator
@@ -185,6 +186,12 @@ class PrereqTestReq(BaseModel):
     value: str | None = None
 
 
+class MicrosoftConfigReq(BaseModel):
+    client_id: str
+    client_secret: str = ""
+    tenant: str = "common"
+
+
 class AutobotsRuntime:
     """Dependency container for all Autobots subsystems."""
 
@@ -202,6 +209,7 @@ class AutobotsRuntime:
         self.mac_service = MacServiceManager(self.cfg_mgr)
         self.gmail_watcher = GmailWatcher(self.cfg_mgr)
         self.google_workspace = GoogleWorkspaceClient(self.cfg_mgr)
+        self.microsoft_workspace = MicrosoftWorkspaceClient(self.cfg_mgr)
         self.voice_transcriber = VoiceTranscriber(self.cfg_mgr)
         self.tools = ToolRegistry(
             self.cfg_mgr,
@@ -210,6 +218,7 @@ class AutobotsRuntime:
             self.approvals,
             gmail_watcher=self.gmail_watcher,
             google_workspace=self.google_workspace,
+            microsoft_workspace=self.microsoft_workspace,
         )
         self.studio = CustomStudioManager(self.cfg_mgr, self.skills, self.router)
         self.runner = AgentRunner(
@@ -247,6 +256,7 @@ class AutobotsRuntime:
             mac_service=self.mac_service,
             gmail_watcher=self.gmail_watcher,
             google_workspace=self.google_workspace,
+            microsoft_workspace=self.microsoft_workspace,
             voice_transcriber=self.voice_transcriber,
         )
 
@@ -742,6 +752,7 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
                 "app_password_configured": bool(rt.cfg_mgr.get_secret("GMAIL_APP_PASSWORD")),
             },
             "google_workspace": rt.google_workspace.status(),
+            "microsoft_workspace": rt.microsoft_workspace.status(),
         }
 
     @app.post("/api/system/launch-agent")
@@ -812,6 +823,68 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         except Exception as exc:
             return HTMLResponse(
                 f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ OAuth Failed</h2><p>{exc}</p></body></html>",
+                status_code=400,
+            )
+
+    @app.get("/api/microsoft/status")
+    async def microsoft_status() -> dict[str, Any]:
+        return rt.microsoft_workspace.status()
+
+    @app.post("/api/microsoft/config")
+    async def microsoft_config(req: MicrosoftConfigReq) -> dict[str, Any]:
+        try:
+            return rt.microsoft_workspace.save_client_config(
+                client_id=req.client_id,
+                client_secret=req.client_secret,
+                tenant=req.tenant,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/microsoft/oauth/start")
+    async def microsoft_oauth_start(account: str = "outlook") -> Any:
+        st = rt.microsoft_workspace.status()
+        if not st["client_configured"]:
+            html_body = (
+                "<html><body style='font-family:-apple-system,sans-serif;max-width:620px;margin:48px auto;line-height:1.5'>"
+                "<h2>Microsoft Graph OAuth Client Needed (Outlook &amp; UTP)</h2>"
+                "<p>Save your free Azure App Registration <strong>Application (client) ID</strong> first:</p>"
+                "<ol><li>Go to <code>portal.azure.com</code> &rarr; App registrations &rarr; New registration</li>"
+                "<li>Supported account types: <strong>Accounts in any organizational directory and personal Microsoft accounts</strong></li>"
+                "<li>Redirect URI (Public client / Web): <code>http://127.0.0.1:8787/api/microsoft/oauth/callback</code></li>"
+                "<li>POST <code>{\"client_id\": \"YOUR_CLIENT_ID\"}</code> to <code>http://127.0.0.1:8787/api/microsoft/config</code>, then refresh!</li></ol>"
+                "</body></html>"
+            )
+            return HTMLResponse(html_body, status_code=400)
+        cfg = rt.cfg_mgr.config
+        redirect_uri = f"http://{cfg.host}:{cfg.port}/api/microsoft/oauth/callback"
+        url = rt.microsoft_workspace.build_auth_url(redirect_uri, account=account)
+        return RedirectResponse(url)
+
+    @app.get("/api/microsoft/oauth/callback")
+    async def microsoft_oauth_callback(code: str = "", state: str = "", error: str = "", error_description: str = "") -> Any:
+        if error:
+            return HTMLResponse(
+                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Microsoft Sign-In Error</h2><p>{error}: {error_description}</p></body></html>",
+                status_code=400,
+            )
+        if not code or not state:
+            return HTMLResponse(
+                "<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>Missing OAuth code/state.</h2></body></html>",
+                status_code=400,
+            )
+        try:
+            res = await rt.microsoft_workspace.exchange_code(code, state)
+            return HTMLResponse(
+                f"<html><body style='font-family:-apple-system,sans-serif;max-width:560px;margin:48px auto'>"
+                f"<h2>✅ Microsoft Account Connected!</h2>"
+                f"<p>Authorized <strong>{res.get('email') or res['account']}</strong> under slot <code>{res['account']}</code>.</p>"
+                f"<p>Close this tab and test <code>/outlook</code> or <code>@ratchet check my {res['account']} emails</code> in Telegram.</p>"
+                f"</body></html>"
+            )
+        except Exception as exc:
+            return HTMLResponse(
+                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Microsoft OAuth Failed</h2><p>{exc}</p></body></html>",
                 status_code=400,
             )
 
