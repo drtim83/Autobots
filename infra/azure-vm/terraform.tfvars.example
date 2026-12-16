@@ -1,0 +1,20 @@
+# Copy to terraform.tfvars (gitignored) and fill in your Azure Subscription ID.
+subscription_id = "00000000-0000-0000-0000-000000000000"
+
+resource_group_name = "autobots-rg"
+location            = "malaysiawest"
+vm_name             = "autobots-vm"
+vm_size             = "Standard_B2ats_v2"
+admin_username      = "azureuser"
+ssh_public_key_path = "~/.ssh/oci_autobots.pub"
+
+# Restrict to "<YOUR_PUBLIC_IP>/32" for tighter security, or "*" for travel/mobile SSH.
+allowed_ssh_cidr = "*"
+
+os_disk_size_gb = 30
+os_disk_type    = "StandardSSD_LRS"
+swap_size_gb    = 2
+
+# Optional: Day-29 shutdown failsafe before a 30-day Free Trial expires (UTC).
+# day29_teardown_utc = "2027-01-13 01:05:00 UTC"
+# telegram_chat_id   = "123456789"

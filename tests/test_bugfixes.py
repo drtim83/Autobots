@@ -374,7 +374,10 @@ def test_mac_service_launch_agent_plist_generation(tmp_home: Path) -> None:
     mgr = MacServiceManager(cfg, plist_path=plist_target)
     xml = mgr.build_launch_agent_plist()
     assert "<string>com.drtim83.autobots</string>" in xml
-    assert "autobots.server:app" in xml
+    assert "autobots.server:create_app" in xml
+    assert "--factory" in xml
+    assert "<string>-B</string>" in xml
+    assert "PYTHONDONTWRITEBYTECODE" in xml
     assert f"<string>{tmp_home}</string>" in xml
     assert "<key>RunAtLoad</key>" in xml
 
@@ -1551,6 +1554,188 @@ async def test_microsoft_tools_graph_approval_and_desktop_fallback(
         s, out = await reg.execute("ms_calendar", {"account": "utp", "action": "create_event", "summary": "Sync", "start_iso": "2026-12-16T15:00:00", "end_iso": "2026-12-16T16:00:00"}, ctx)
         assert s == "ok" and "Created [utp] event" in out
         assert apr_calls == ["ms_mail", "ms_calendar"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_mac_type_in_app_uses_native_bridge(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import httpx
+    from autobots.approvals import ApprovalManager
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "native_bridge_tools.db")
+    await db.connect()
+    try:
+        reg = ToolRegistry(
+            cfg,
+            db,
+            MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))),
+            ApprovalManager(db, WSHub()),
+        )
+        ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=tmp_home)
+        monkeypatch.setenv("AUTOBOTS_NATIVE_BRIDGE_URL", "http://127.0.0.1:8788")
+        monkeypatch.setenv("AUTOBOTS_NATIVE_BRIDGE_TOKEN", "secret-tok")
+
+        captured: list[dict] = []
+
+        class FakeResponse:
+            def __init__(self, status_code: int, body: dict) -> None:
+                self.status_code = status_code
+                self._body = body
+                self.content = json.dumps(body).encode()
+                self.text = json.dumps(body)
+
+            def json(self) -> dict:
+                return self._body
+
+        class FakeAsyncClient:
+            def __init__(self, **_kw) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            async def post(self, url: str, headers=None, json=None):
+                captured.append({"url": url, "headers": headers, "json": json})
+                if json["text"] == "deny-me":
+                    return FakeResponse(403, {"ok": False, "error": "accessibility_denied"})
+                return FakeResponse(200, {"ok": True, "accessibility_trusted": True, "pasted": True})
+
+        monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+        s, out = await reg.execute(
+            "mac_type_in_app",
+            {"app_name": "Antigravity", "text": "hello world", "press_enter": True},
+            ctx,
+        )
+        assert s == "ok"
+        assert "pasted text" in out
+        assert captured[0]["url"] == "http://127.0.0.1:8788/type"
+        assert captured[0]["headers"]["X-Autobots-Token"] == "secret-tok"
+
+        s2, out2 = await reg.execute(
+            "mac_type_in_app",
+            {"app_name": "Antigravity", "text": "deny-me"},
+            ctx,
+        )
+        assert s2 == "denied"
+        assert "AXIsProcessTrusted=false" in out2
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_mac_relay_tools_screenshot_open_apps_and_offline(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import json
+    import httpx
+    from autobots.approvals import ApprovalManager
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    (tmp_home / "mac_bridge.token").write_text("file-relay-tok", encoding="utf-8")
+    monkeypatch.setenv("AUTOBOTS_NATIVE_BRIDGE_URL", "http://127.0.0.1:8788")
+    monkeypatch.delenv("AUTOBOTS_NATIVE_BRIDGE_TOKEN", raising=False)
+
+    db = Database(tmp_home / "relay_tools.db")
+    await db.connect()
+    try:
+        reg = ToolRegistry(
+            cfg,
+            db,
+            MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))),
+            ApprovalManager(db, WSHub()),
+        )
+        ws = tmp_home / "bot_ws"
+        ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=ws)
+        png_bytes = b"\x89PNG\r\n\x1a\nfake-shot"
+
+        class FakeResponse:
+            def __init__(self, status_code: int, body: dict) -> None:
+                self.status_code = status_code
+                self._body = body
+                self.content = json.dumps(body).encode()
+                self.text = json.dumps(body)
+
+            def json(self) -> dict:
+                return self._body
+
+        offline_mode = False
+
+        class FakeAsyncClient:
+            def __init__(self, **_kw) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            async def get(self, url: str, headers=None):
+                assert headers["X-Autobots-Token"] == "file-relay-tok"
+                if offline_mode:
+                    raise httpx.ConnectError("relay down")
+                return FakeResponse(
+                    200,
+                    {
+                        "ok": True,
+                        "installed": [{"name": "Antigravity IDE", "path": "/Applications/Antigravity IDE.app"}],
+                        "running": ["Antigravity IDE"],
+                    },
+                )
+
+            async def post(self, url: str, headers=None, json=None):
+                assert headers["X-Autobots-Token"] == "file-relay-tok"
+                if offline_mode:
+                    raise httpx.ConnectError("relay down")
+                if url.endswith("/open-app"):
+                    return FakeResponse(
+                        200,
+                        {"ok": True, "resolved_name": "Antigravity IDE", "resolved_path": "/Applications/Antigravity IDE.app"},
+                    )
+                if url.endswith("/screenshot"):
+                    return FakeResponse(
+                        200,
+                        {
+                            "ok": True,
+                            "filename": "screenshot_test.png",
+                            "size": len(png_bytes),
+                            "png_base64": base64.b64encode(png_bytes).decode(),
+                        },
+                    )
+                raise AssertionError(f"Unexpected URL: {url}")
+
+        monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+        s, out = await reg.execute("mac_list_apps", {}, ctx)
+        assert s == "ok" and "Antigravity IDE" in out
+
+        s, out = await reg.execute("mac_open_app", {"app_name": "antigravity"}, ctx)
+        assert s == "ok" and "Opened 'Antigravity IDE'" in out
+
+        s, out = await reg.execute("mac_screenshot", {}, ctx)
+        assert s == "ok" and "[AUTOBOTS_IMAGE:" in out
+        shot_file = ws / "screenshot_test.png"
+        assert shot_file.read_bytes() == png_bytes
+
+        offline_mode = True
+        s, out = await reg.execute("mac_screenshot", {}, ctx)
+        assert s == "ok" and "offline or asleep" in out
     finally:
         await db.close()
 

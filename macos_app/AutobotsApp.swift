@@ -1,12 +1,540 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
+import Darwin
 import Foundation
 import SwiftUI
 import WebKit
+
+final class NativeMacBridge {
+    let port: UInt16 = 8788
+    let token: String
+    private var serverFD: Int32 = -1
+    private var isRunning = false
+    private let stateLock = NSLock()
+    private let queue = DispatchQueue(label: "com.drtim83.autobots.nativebridge", qos: .userInitiated)
+
+    init() {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let dir = "\(home)/.autobots"
+        let tokPath = "\(dir)/mac_bridge.token"
+        if let existing = try? String(contentsOfFile: tokPath, encoding: .utf8) {
+            let trimmed = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                self.token = trimmed
+                return
+            }
+        }
+        let fresh = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if fm.createFile(
+            atPath: tokPath,
+            contents: Data(fresh.utf8),
+            attributes: [.posixPermissions: 0o600]
+        ) {
+            self.token = fresh
+        } else {
+            self.token = fresh
+        }
+    }
+
+    func start() {
+        stop()
+        signal(SIGPIPE, SIG_IGN)
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            return
+        }
+
+        stateLock.lock()
+        serverFD = fd
+        isRunning = true
+        stateLock.unlock()
+
+        queue.async { [weak self] in
+            self?.acceptLoop(fd: fd)
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        isRunning = false
+        let fd = serverFD
+        serverFD = -1
+        stateLock.unlock()
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+    }
+
+    private func acceptLoop(fd: Int32) {
+        while true {
+            stateLock.lock()
+            let active = isRunning && serverFD == fd
+            stateLock.unlock()
+            if !active { break }
+
+            let clientFD = Darwin.accept(fd, nil, nil)
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleClient(clientFD)
+            }
+        }
+    }
+
+    private func handleClient(_ clientFD: Int32) {
+        defer { Darwin.close(clientFD) }
+        guard let req = readHTTPRequest(clientFD) else {
+            sendJSON(clientFD, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "invalid_request"])
+            return
+        }
+        if req.headers["x-autobots-token"] != token {
+            sendJSON(clientFD, status: 401, reason: "Unauthorized", payload: ["ok": false, "error": "unauthorized"])
+            return
+        }
+
+        switch (req.method, req.path) {
+        case ("GET", "/status"):
+            let trusted = AXIsProcessTrusted()
+            sendJSON(
+                clientFD,
+                status: 200,
+                reason: "OK",
+                payload: ["ok": true, "accessibility_trusted": trusted, "pid": Int(getpid())]
+            )
+
+        case ("POST", "/accessibility/prompt"):
+            var trusted = false
+            DispatchQueue.main.sync {
+                let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                let opts = [key: true] as CFDictionary
+                trusted = AXIsProcessTrustedWithOptions(opts)
+            }
+            sendJSON(
+                clientFD,
+                status: 200,
+                reason: "OK",
+                payload: ["ok": true, "accessibility_trusted": trusted]
+            )
+
+        case ("POST", "/type"):
+            guard AXIsProcessTrusted() else {
+                sendJSON(
+                    clientFD,
+                    status: 403,
+                    reason: "Forbidden",
+                    payload: ["ok": false, "error": "accessibility_denied", "accessibility_trusted": false]
+                )
+                return
+            }
+            guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                sendJSON(clientFD, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let rawName = (obj["app_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawPath = (obj["app_path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = obj["text"] as? String ?? ""
+            let shortcut = (obj["shortcut"] as? String ?? "none").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let pressEnter = (obj["press_enter"] as? Bool) ?? true
+            let rawDelay = (obj["delay_seconds"] as? Double) ?? 1.5
+            let delaySeconds = max(0.3, min(rawDelay, 5.0))
+
+            guard !rawName.isEmpty || !rawPath.isEmpty else {
+                sendJSON(clientFD, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "missing_app_name"])
+                return
+            }
+            guard !text.isEmpty else {
+                sendJSON(clientFD, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "missing_text"])
+                return
+            }
+
+            let resolved = rawPath.isEmpty ? resolveMacApp(rawName) : (name: rawName, path: rawPath)
+            let appName = resolved.name.isEmpty ? rawName : resolved.name
+            let appPath = resolved.path
+
+            let target = appPath.isEmpty ? appName : appPath
+            let openProc = Process()
+            openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            openProc.arguments = ["-a", target]
+            let errPipe = Pipe()
+            openProc.standardError = errPipe
+            do {
+                try openProc.run()
+                openProc.waitUntilExit()
+            } catch {
+                sendJSON(
+                    clientFD,
+                    status: 500,
+                    reason: "Internal Server Error",
+                    payload: ["ok": false, "error": "open_failed: \(error.localizedDescription)"]
+                )
+                return
+            }
+            if openProc.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                sendJSON(
+                    clientFD,
+                    status: 500,
+                    reason: "Internal Server Error",
+                    payload: ["ok": false, "error": "Failed to open '\(appName)' (exit \(openProc.terminationStatus)): \(errStr)"]
+                )
+                return
+            }
+
+            DispatchQueue.main.sync {
+                let lowerName = appName.lowercased()
+                let lowerPath = appPath.lowercased()
+                for running in NSWorkspace.shared.runningApplications {
+                    let matchURL = !lowerPath.isEmpty && (running.bundleURL?.path.lowercased() == lowerPath)
+                    let matchName = !lowerName.isEmpty && ((running.localizedName ?? "").lowercased() == lowerName)
+                    if matchURL || matchName {
+                        if #available(macOS 14.0, *) {
+                            running.activate()
+                        } else {
+                            running.activate(options: [.activateIgnoringOtherApps])
+                        }
+                        break
+                    }
+                }
+            }
+
+            Thread.sleep(forTimeInterval: delaySeconds)
+
+            DispatchQueue.main.sync {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+            }
+
+            if shortcut == "cmd+l" {
+                postKey(37, flags: .maskCommand)
+                Thread.sleep(forTimeInterval: 0.25)
+            } else if shortcut == "cmd+n" {
+                postKey(45, flags: .maskCommand)
+                Thread.sleep(forTimeInterval: 0.25)
+            } else if shortcut == "cmd+shift+l" {
+                postKey(37, flags: [.maskCommand, .maskShift])
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+
+            postKey(9, flags: .maskCommand)
+            Thread.sleep(forTimeInterval: 0.2)
+            if pressEnter {
+                postKey(36, flags: [])
+            }
+
+            sendJSON(
+                clientFD,
+                status: 200,
+                reason: "OK",
+                payload: ["ok": true, "accessibility_trusted": true, "pasted": true, "resolved_name": appName]
+            )
+
+        case ("GET", "/apps"):
+            let installed = installedMacApps().map { ["name": $0.name, "path": $0.path] }
+            var runningNames: [String] = []
+            DispatchQueue.main.sync {
+                runningNames = NSWorkspace.shared.runningApplications
+                    .filter { $0.activationPolicy == .regular }
+                    .compactMap { $0.localizedName }
+            }
+            sendJSON(
+                clientFD,
+                status: 200,
+                reason: "OK",
+                payload: ["ok": true, "installed": installed, "running": runningNames]
+            )
+
+        case ("POST", "/open-app"):
+            guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                sendJSON(clientFD, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let rawName = (obj["app_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawPath = (obj["app_path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetArg = (obj["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawName.isEmpty || !rawPath.isEmpty else {
+                sendJSON(clientFD, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "missing_app_name"])
+                return
+            }
+            let resolved = rawPath.isEmpty ? resolveMacApp(rawName) : (name: rawName, path: rawPath)
+            let appName = resolved.name.isEmpty ? rawName : resolved.name
+            let appPath = resolved.path
+
+            let openProc = Process()
+            openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            var args = ["-a", appPath.isEmpty ? appName : appPath]
+            if !targetArg.isEmpty {
+                args.append(targetArg)
+            }
+            openProc.arguments = args
+            let errPipe = Pipe()
+            openProc.standardError = errPipe
+            do {
+                try openProc.run()
+                openProc.waitUntilExit()
+            } catch {
+                sendJSON(
+                    clientFD,
+                    status: 500,
+                    reason: "Internal Server Error",
+                    payload: ["ok": false, "error": "open_failed: \(error.localizedDescription)"]
+                )
+                return
+            }
+            if openProc.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                sendJSON(
+                    clientFD,
+                    status: 500,
+                    reason: "Internal Server Error",
+                    payload: ["ok": false, "error": "Failed to open '\(appName)' (exit \(openProc.terminationStatus)): \(errStr)"]
+                )
+                return
+            }
+            DispatchQueue.main.sync {
+                let lowerName = appName.lowercased()
+                let lowerPath = appPath.lowercased()
+                for running in NSWorkspace.shared.runningApplications {
+                    let matchURL = !lowerPath.isEmpty && (running.bundleURL?.path.lowercased() == lowerPath)
+                    let matchName = !lowerName.isEmpty && ((running.localizedName ?? "").lowercased() == lowerName)
+                    if matchURL || matchName {
+                        if #available(macOS 14.0, *) {
+                            running.activate()
+                        } else {
+                            running.activate(options: [.activateIgnoringOtherApps])
+                        }
+                        break
+                    }
+                }
+            }
+            sendJSON(
+                clientFD,
+                status: 200,
+                reason: "OK",
+                payload: ["ok": true, "resolved_name": appName, "resolved_path": appPath]
+            )
+
+        case ("POST", "/screenshot"):
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyyMMdd_HHmmss"
+            let filename = "screenshot_\(formatter.string(from: Date())).png"
+            let tmpPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("autobots_\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            proc.arguments = ["-x", tmpPath]
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+            } catch {
+                sendJSON(
+                    clientFD,
+                    status: 500,
+                    reason: "Internal Server Error",
+                    payload: ["ok": false, "error": "screencapture_failed: \(error.localizedDescription)"]
+                )
+                return
+            }
+            guard proc.terminationStatus == 0,
+                  let data = FileManager.default.contents(atPath: tmpPath),
+                  !data.isEmpty else {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                sendJSON(
+                    clientFD,
+                    status: 403,
+                    reason: "Forbidden",
+                    payload: [
+                        "ok": false,
+                        "error": "screen_recording_denied",
+                        "detail": errStr.isEmpty ? "Screen Recording permission needed" : errStr,
+                    ]
+                )
+                return
+            }
+            sendJSON(
+                clientFD,
+                status: 200,
+                reason: "OK",
+                payload: [
+                    "ok": true,
+                    "filename": filename,
+                    "size": data.count,
+                    "png_base64": data.base64EncodedString(),
+                ]
+            )
+
+        default:
+            sendJSON(clientFD, status: 404, reason: "Not Found", payload: ["ok": false, "error": "not_found"])
+        }
+    }
+
+    private func installedMacApps() -> [(name: String, path: String)] {
+        let fm = FileManager.default
+        let homeApps = (fm.homeDirectoryForCurrentUser.path as NSString).appendingPathComponent("Applications")
+        let dirs = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            homeApps,
+        ]
+        var seen = Set<String>()
+        var result: [(name: String, path: String)] = []
+        for dir in dirs {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for item in items.sorted() where item.lowercased().hasSuffix(".app") {
+                let full = (dir as NSString).appendingPathComponent(item)
+                let key = full.lowercased()
+                if seen.contains(key) { continue }
+                seen.insert(key)
+                let stem = String(item.dropLast(4))
+                result.append((name: stem, path: full))
+            }
+        }
+        return result
+    }
+
+    private func resolveMacApp(_ rawName: String) -> (name: String, path: String) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", "") }
+        let stem = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)).trimmingCharacters(in: .whitespaces) : trimmed
+        let q = stem.lowercased()
+        let apps = installedMacApps()
+        if let exact = apps.first(where: { $0.name.lowercased() == q }) {
+            return exact
+        }
+        if let prefix = apps.first(where: { $0.name.lowercased().hasPrefix(q) }) {
+            return prefix
+        }
+        if let partial = apps.first(where: { $0.name.lowercased().contains(q) }) {
+            return partial
+        }
+        return (stem, "")
+    }
+
+    private func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags) {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            return
+        }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.03)
+        up.post(tap: .cghidEventTap)
+    }
+
+    private struct HTTPReq {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private func readHTTPRequest(_ clientFD: Int32) -> HTTPReq? {
+        var buffer = Data()
+        let delimiter = Data([13, 10, 13, 10])
+        var headerEnd: Range<Data.Index>?
+        var chunk = [UInt8](repeating: 0, count: 4096)
+
+        while buffer.count < 65536 {
+            let n = Darwin.recv(clientFD, &chunk, chunk.count, 0)
+            if n <= 0 { break }
+            buffer.append(contentsOf: chunk[0..<n])
+            if let range = buffer.range(of: delimiter) {
+                headerEnd = range
+                break
+            }
+        }
+        guard let hRange = headerEnd else { return nil }
+        guard let headerStr = String(data: buffer.subdata(in: 0..<hRange.lowerBound), encoding: .utf8) else {
+            return nil
+        }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { return nil }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        let method = String(parts[0]).uppercased()
+        let rawPath = String(parts[1])
+        let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        let contentLength = min(max(Int(headers["content-length"] ?? "0") ?? 0, 0), 1024 * 1024)
+        var bodyData = buffer.subdata(in: hRange.upperBound..<buffer.count)
+        while bodyData.count < contentLength {
+            let n = Darwin.recv(clientFD, &chunk, chunk.count, 0)
+            if n <= 0 { break }
+            bodyData.append(contentsOf: chunk[0..<n])
+        }
+        if bodyData.count > contentLength {
+            bodyData = bodyData.subdata(in: 0..<contentLength)
+        }
+        return HTTPReq(method: method, path: path, headers: headers, body: bodyData)
+    }
+
+    private func sendJSON(_ clientFD: Int32, status: Int, reason: String, payload: [String: Any]) {
+        let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var packet = Data(header.utf8)
+        packet.append(body)
+        packet.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < packet.count {
+                let n = Darwin.send(clientFD, base.advanced(by: sent), packet.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+}
 
 final class BackendManager: ObservableObject {
     @Published var isReady = false
     @Published var statusMessage = "Starting Autobots backend..."
     private var process: Process?
+    private var relayProcess: Process?
+    private var relayActive = false
+    private let nativeBridge = NativeMacBridge()
     let port = 8787
 
     var serverURL: URL {
@@ -42,6 +570,9 @@ final class BackendManager: ObservableObject {
         let existing = env["PATH"] ?? ""
         env["PATH"] = (extraPaths + [existing]).joined(separator: ":")
         env["AUTOBOTS_ROOT"] = rootPath
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["AUTOBOTS_NATIVE_BRIDGE_URL"] = "http://127.0.0.1:\(nativeBridge.port)"
+        env["AUTOBOTS_NATIVE_BRIDGE_TOKEN"] = nativeBridge.token
         let backendPath = "\(rootPath)/backend"
         if let existingPy = env["PYTHONPATH"], !existingPy.isEmpty {
             env["PYTHONPATH"] = "\(backendPath):\(existingPy)"
@@ -52,9 +583,35 @@ final class BackendManager: ObservableObject {
     }
 
     private func resolveRootPath() -> String {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let runtimeRoot = "\(home)/.autobots/runtime"
+        let runtimeServer = "\(runtimeRoot)/backend/autobots/server.py"
+        let runtimePyproject = "\(runtimeRoot)/pyproject.toml"
+        if fm.fileExists(atPath: runtimeServer), fm.fileExists(atPath: runtimePyproject) {
+            return runtimeRoot
+        }
+
         if let resPath = Bundle.main.resourcePath {
             let bundledPyproject = (resPath as NSString).appendingPathComponent("pyproject.toml")
-            if FileManager.default.fileExists(atPath: bundledPyproject) {
+            let bundledBackend = (resPath as NSString).appendingPathComponent("backend/autobots")
+            if fm.fileExists(atPath: bundledPyproject), fm.fileExists(atPath: bundledBackend) {
+                try? fm.createDirectory(atPath: runtimeRoot, withIntermediateDirectories: true)
+                for item in ["pyproject.toml", "README.md", "backend", "docs", "frontend"] {
+                    let src = (resPath as NSString).appendingPathComponent(item)
+                    let dst = (runtimeRoot as NSString).appendingPathComponent(item)
+                    guard fm.fileExists(atPath: src) else { continue }
+                    if fm.fileExists(atPath: dst) {
+                        try? fm.removeItem(atPath: dst)
+                    }
+                    try? fm.copyItem(atPath: src, toPath: dst)
+                }
+                if fm.fileExists(atPath: runtimeServer) {
+                    return runtimeRoot
+                }
+                return resPath
+            }
+            if fm.fileExists(atPath: bundledPyproject) {
                 return resPath
             }
         }
@@ -95,7 +652,7 @@ final class BackendManager: ObservableObject {
         guard FileManager.default.isExecutableFile(atPath: pythonPath) else { return false }
         let check = Process()
         check.executableURL = URL(fileURLWithPath: pythonPath)
-        check.arguments = ["-c", "import fastapi, uvicorn, telegram, google.genai, pypdf, autobots"]
+        check.arguments = ["-B", "-c", "import fastapi, uvicorn, telegram, google.genai, pypdf, autobots"]
         check.environment = env
         do {
             try check.run()
@@ -106,12 +663,39 @@ final class BackendManager: ObservableObject {
         }
     }
 
+    private func loadRelayConfig(autobotsHome: String) -> [String: Any]? {
+        let path = "\(autobotsHome)/relay.json"
+        guard let data = FileManager.default.contents(atPath: path),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (obj["enabled"] as? Bool) == true else {
+            return nil
+        }
+        return obj
+    }
+
     func start() {
         stop()
+        nativeBridge.start()
         let rootPath = resolveRootPath()
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let autobotsHome = "\(home)/.autobots"
         try? FileManager.default.createDirectory(atPath: autobotsHome, withIntermediateDirectories: true)
+
+        if let relayCfg = loadRelayConfig(autobotsHome: autobotsHome),
+           let vmHost = (relayCfg["vm_host"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !vmHost.isEmpty {
+            let vmUser = (relayCfg["vm_user"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "azureuser"
+            let sshKey = (relayCfg["ssh_key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "\(home)/.ssh/oci_autobots.key"
+            let remotePort = (relayCfg["remote_port"] as? Int) ?? Int(nativeBridge.port)
+            relayActive = true
+            DispatchQueue.main.async {
+                self.statusMessage = "Connecting Mac Relay to Azure (\(vmHost))..."
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.runRelayLoop(vmUser: vmUser, vmHost: vmHost, sshKey: sshKey, remotePort: remotePort)
+            }
+            return
+        }
 
         let devVenvPython = "\(rootPath)/.venv/bin/python"
         let managedVenvDir = "\(autobotsHome)/.venv"
@@ -177,6 +761,7 @@ final class BackendManager: ObservableObject {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: py)
             proc.arguments = [
+                "-B",
                 "-m", "uvicorn",
                 "autobots.server:create_app",
                 "--factory",
@@ -228,7 +813,78 @@ final class BackendManager: ObservableObject {
         }
     }
 
+    private func runRelayLoop(vmUser: String, vmHost: String, sshKey: String, remotePort: Int) {
+        let logPath = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.autobots/relay_ssh.log"
+        while relayActive {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            proc.arguments = [
+                "-N",
+                "-i", sshKey,
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-R", "127.0.0.1:\(remotePort):127.0.0.1:\(nativeBridge.port)",
+                "-L", "127.0.0.1:\(self.port):127.0.0.1:\(self.port)",
+                "\(vmUser)@\(vmHost)",
+            ]
+            FileManager.default.createFile(atPath: logPath, contents: nil)
+            if let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath)) {
+                proc.standardOutput = fh
+                proc.standardError = fh
+            }
+            do {
+                try proc.run()
+                self.relayProcess = proc
+            } catch {
+                DispatchQueue.main.async {
+                    self.isReady = false
+                    self.statusMessage = "Relay SSH launch failed: \(error.localizedDescription)"
+                }
+                Thread.sleep(forTimeInterval: 4.0)
+                continue
+            }
+
+            var signaledReady = false
+            for _ in 0..<25 {
+                if !relayActive || !proc.isRunning { break }
+                if checkHealthOnce() {
+                    signaledReady = true
+                    DispatchQueue.main.async {
+                        self.isReady = true
+                        self.statusMessage = "Azure Cloud + Mac Relay Online"
+                    }
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.4)
+            }
+            if !signaledReady && proc.isRunning && relayActive {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Waiting for Azure VM health over SSH tunnel..."
+                }
+            }
+            proc.waitUntilExit()
+            self.relayProcess = nil
+            if relayActive {
+                DispatchQueue.main.async {
+                    self.isReady = false
+                    self.statusMessage = "Reconnecting Mac Relay to Azure (\(vmHost))..."
+                }
+                Thread.sleep(forTimeInterval: 3.0)
+            }
+        }
+    }
+
     func stop() {
+        relayActive = false
+        if let rproc = relayProcess, rproc.isRunning {
+            rproc.terminate()
+            rproc.waitUntilExit()
+        }
+        relayProcess = nil
+        nativeBridge.stop()
         if let proc = process, proc.isRunning {
             proc.terminate()
             proc.waitUntilExit()

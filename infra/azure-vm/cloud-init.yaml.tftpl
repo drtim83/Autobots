@@ -1,0 +1,117 @@
+#cloud-config
+package_update: true
+packages:
+  - git
+  - curl
+  - ffmpeg
+  - build-essential
+  - rsync
+
+write_files:
+  - path: /etc/systemd/system/autobots.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Autobots 24/7 AI Agent Studio
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=${admin_username}
+      WorkingDirectory=/home/${admin_username}/.autobots
+      Environment=AUTOBOTS_HOME=/home/${admin_username}/.autobots
+      Environment=AUTOBOTS_ROOT=/home/${admin_username}/autobots-app
+      Environment=PYTHONPATH=/home/${admin_username}/autobots-app/backend
+      Environment=PYTHONDONTWRITEBYTECODE=1
+      Environment=AUTOBOTS_NATIVE_BRIDGE_URL=http://127.0.0.1:8788
+      ExecStart=/home/${admin_username}/.autobots/.venv/bin/python -B -m uvicorn autobots.server:create_app --factory --host 127.0.0.1 --port 8787
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+
+%{ if day29_teardown_utc != "" ~}
+  - path: /home/${admin_username}/autobots-day29-teardown.sh
+    permissions: "0700"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      CHAT_ID="${telegram_chat_id}"
+      if [ -n "$CHAT_ID" ] && [ -x /home/${admin_username}/.autobots/.venv/bin/python ]; then
+        /home/${admin_username}/.autobots/.venv/bin/python -B - "$CHAT_ID" <<'PY' || true
+      import sys
+      from pathlib import Path
+      import httpx
+
+      chat_id = sys.argv[1]
+      env_path = Path("/home/${admin_username}/.autobots/.env")
+      token = ""
+      if env_path.is_file():
+          for line in env_path.read_text(encoding="utf-8").splitlines():
+              if line.startswith("TELEGRAM_BOT_TOKEN="):
+                  token = line.split("=", 1)[1].strip().strip('"').strip("'")
+                  break
+
+      if token:
+          msg = (
+              "⚠️ Azure Free Trial Day 29 Teardown Alert\n\n"
+              "Stopping autobots.service and shutting down the VM in 15 minutes.\n\n"
+              "Confirm resource group deletion in Azure Portal:\n"
+              "https://portal.azure.com/#resource/subscriptions/${subscription_id}/resourceGroups/${resource_group}/overview"
+          )
+          httpx.post(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              json={"chat_id": int(chat_id), "text": msg},
+              timeout=15.0,
+          )
+      PY
+      fi
+
+      sudo systemctl disable --now autobots || true
+      sudo shutdown -h +15 "Azure Free Trial scheduled shutdown"
+
+  - path: /etc/systemd/system/autobots-day29-teardown.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Azure Free Trial Day 29 Teardown Script
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      User=${admin_username}
+      ExecStart=/home/${admin_username}/autobots-day29-teardown.sh
+
+  - path: /etc/systemd/system/autobots-day29-teardown.timer
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Azure Free Trial Day 29 Teardown Alert & Shutdown
+
+      [Timer]
+      OnCalendar=${day29_teardown_utc}
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+%{ endif ~}
+
+runcmd:
+  - |
+    if [ ! -f /swapfile ] && [ "${swap_size_gb}" -gt 0 ]; then
+      fallocate -l ${swap_size_gb}G /swapfile
+      chmod 600 /swapfile
+      mkswap /swapfile
+      swapon /swapfile
+      grep -qF '/swapfile none swap sw 0 0' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    fi
+  - mkdir -p /home/${admin_username}/autobots-app /home/${admin_username}/.autobots
+  - chown -R ${admin_username}:${admin_username} /home/${admin_username}
+  - su - ${admin_username} -c 'test -x "$HOME/.local/bin/uv" || curl -LsSf https://astral.sh/uv/install.sh | sh'
+  - systemctl daemon-reload
+%{ if day29_teardown_utc != "" ~}
+  - systemctl enable --now autobots-day29-teardown.timer
+%{ endif ~}

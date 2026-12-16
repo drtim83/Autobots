@@ -111,6 +111,8 @@ swiftc -O \
   -framework SwiftUI \
   -framework AppKit \
   -framework WebKit \
+  -framework ApplicationServices \
+  -framework CoreGraphics \
   "$SCRIPT_DIR/AutobotsApp.swift" \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
@@ -160,13 +162,29 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Autobots sends Apple Events to control apps and paste prompts on your Mac.</string>
 </dict>
 </plist>
 PLIST
 
-echo "5. Ad-hoc code-signing Autobots.app..."
-codesign --force --deep --sign - "$APP_BUNDLE"
-codesign --verify --verbose "$APP_BUNDLE"
+SIGN_IDENTITY="${AUTOBOTS_SIGN_IDENTITY:-Autobots Local Code Signing}"
+KC_PATH="${AUTOBOTS_CODESIGN_KEYCHAIN:-$HOME/.autobots/codesign.keychain-db}"
+KC_PASS_FILE="${AUTOBOTS_CODESIGN_PASS_FILE:-$HOME/.autobots/codesign.pass}"
+SIGN_HASH=""
+if [ -f "$KC_PATH" ] && [ -f "$KC_PASS_FILE" ]; then
+  security unlock-keychain -p "$(cat "$KC_PASS_FILE")" "$KC_PATH"
+  SIGN_HASH="$(security find-identity -p codesigning "$KC_PATH" 2>/dev/null | grep -F "\"$SIGN_IDENTITY\"" | head -n 1 | awk '{print $2}' || true)"
+fi
+if [ -n "$SIGN_HASH" ]; then
+  echo "5. Code-signing Autobots.app with local identity '$SIGN_IDENTITY' ($SIGN_HASH)..."
+  codesign --force --deep --keychain "$KC_PATH" --sign "$SIGN_HASH" "$APP_BUNDLE"
+else
+  echo "5. Ad-hoc code-signing Autobots.app (local signing keychain not found)..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+codesign -d -r - "$APP_BUNDLE" 2>&1 || true
 
 echo "6. Packaging Autobots.dmg..."
 STAGE_DIR="$BUILD_TMP/dmg_stage"

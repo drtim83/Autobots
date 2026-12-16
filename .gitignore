@@ -18,3 +18,14 @@ dist/
 *.db-shm
 .coverage
 htmlcov/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+override.tf
+override.tf.json
+*.token
+*.pass
+*.keychain-db

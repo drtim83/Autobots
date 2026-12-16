@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,7 +26,7 @@ from .db import Database
 from .gmail_watcher import GmailWatcher
 from .google_workspace import GoogleWorkspaceClient
 from .library.curated_skills import CuratedSkillManager
-from .library.curated_tools import ToolRegistry
+from .library.curated_tools import ToolRegistry, get_native_bridge
 from .llama_manager import LlamaManager
 from .llm_router import LLMRouter
 from .macos_service import MacServiceManager
@@ -337,6 +340,22 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        ax_trusted: bool | None = None
+        relay_connected = False
+        bridge_url, bridge_token = get_native_bridge(rt.cfg_mgr)
+        if bridge_url and bridge_token:
+            try:
+                async with httpx.AsyncClient(trust_env=False, timeout=0.6) as client:
+                    resp = await client.get(
+                        f"{bridge_url}/status",
+                        headers={"X-Autobots-Token": bridge_token},
+                    )
+                    if resp.status_code == 200:
+                        relay_connected = True
+                        ax_trusted = bool(resp.json().get("accessibility_trusted"))
+            except Exception:
+                relay_connected = False
+                ax_trusted = None
         return {
             "ok": True,
             "name": "Autobots",
@@ -345,7 +364,24 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
             "home": str(rt.cfg_mgr.home),
             "telegram": rt.telegram.status,
             "llama": await rt.llama_mgr.status(),
+            "mac_relay_connected": relay_connected,
+            "macos_accessibility_trusted": ax_trusted,
         }
+
+    @app.post("/api/macos/accessibility/prompt")
+    async def prompt_macos_accessibility() -> dict[str, Any]:
+        bridge_url, bridge_token = get_native_bridge(rt.cfg_mgr)
+        if not bridge_url or not bridge_token:
+            raise HTTPException(status_code=503, detail="Native macOS bridge is not active.")
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=5.0) as client:
+                resp = await client.post(
+                    f"{bridge_url}/accessibility/prompt",
+                    headers={"X-Autobots-Token": bridge_token},
+                )
+            return resp.json()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Native macOS bridge error: {exc}")
 
     # ── Prerequisites & Downloads ─────────────────────────────────────────
 

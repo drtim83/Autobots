@@ -33,8 +33,11 @@ class MacServiceManager:
         else:
             python_exec = "/usr/bin/python3"
 
+        runtime_root = self.cfg_mgr.home / "runtime"
         app_resources = Path("/Applications/Autobots.app/Contents/Resources")
-        if (app_resources / "backend" / "autobots").is_dir():
+        if (runtime_root / "backend" / "autobots").is_dir():
+            root_path = str(runtime_root)
+        elif (app_resources / "backend" / "autobots").is_dir():
             root_path = str(app_resources)
         else:
             root_path = str(get_repo_root())
@@ -49,6 +52,7 @@ class MacServiceManager:
             "AUTOBOTS_HOME": str(self.cfg_mgr.home),
             "AUTOBOTS_ROOT": root_path,
             "PYTHONPATH": python_path,
+            "PYTHONDONTWRITEBYTECODE": "1",
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         }
         env_xml = "\n".join(
@@ -57,9 +61,11 @@ class MacServiceManager:
         )
         args = [
             python_exec,
+            "-B",
             "-m",
             "uvicorn",
-            "autobots.server:app",
+            "autobots.server:create_app",
+            "--factory",
             "--host",
             cfg.host or "127.0.0.1",
             "--port",

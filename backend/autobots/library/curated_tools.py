@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import importlib.util
 import json
+import os
 import re
 import time
 import urllib.parse
@@ -113,6 +115,20 @@ def resolve_mac_app(app_name: str, candidates: list[Path] | None = None) -> tupl
     return (raw_stem, None)
 
 
+def get_native_bridge(cfg_mgr: ConfigManager) -> tuple[str, str]:
+    """Return (bridge_url, bridge_token) from env or ~/.autobots/mac_bridge.token."""
+    url = os.environ.get("AUTOBOTS_NATIVE_BRIDGE_URL", "").strip().rstrip("/")
+    token = os.environ.get("AUTOBOTS_NATIVE_BRIDGE_TOKEN", "").strip()
+    if not token:
+        tok_path = cfg_mgr.home / "mac_bridge.token"
+        if tok_path.is_file():
+            try:
+                token = tok_path.read_text(encoding="utf-8").strip()
+            except Exception:
+                token = ""
+    return url, token
+
+
 @dataclass
 class ToolExecutionContext:
     bot_id: str
@@ -143,6 +159,9 @@ class ToolRegistry:
         self.google_workspace = google_workspace
         self.microsoft_workspace = microsoft_workspace
         self._builtin_specs = self._build_builtin_specs()
+
+    def _native_bridge(self) -> tuple[str, str]:
+        return get_native_bridge(self.cfg_mgr)
 
     def _build_builtin_specs(self) -> list[dict[str, Any]]:
         return [
@@ -1042,6 +1061,28 @@ class ToolRegistry:
                 return resp.text[:8000]
 
         if name == "mac_list_apps":
+            bridge_url, bridge_token = self._native_bridge()
+            if bridge_url and bridge_token:
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+                        resp = await client.get(
+                            f"{bridge_url}/apps",
+                            headers={"X-Autobots-Token": bridge_token},
+                        )
+                    payload = resp.json() if resp.content else {}
+                except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
+                    return (
+                        "Your MacBook relay is currently offline or asleep, so I cannot run 'mac_list_apps' right now. "
+                        "Wake your MacBook with Autobots.app open and try again."
+                    )
+                if resp.status_code == 200 and payload.get("ok"):
+                    installed = payload.get("installed") or []
+                    running = payload.get("running") or []
+                    installed_lines = [f"- {item.get('name')} ({item.get('path')})" for item in installed]
+                    running_line = f"\n\nRunning GUI apps: {', '.join(running)}" if running else ""
+                    return "Installed macOS apps:\n" + "\n".join(installed_lines) + running_line
+                raise RuntimeError(f"Native macOS bridge error ({resp.status_code}): {payload.get('error') or resp.text.strip()}")
+
             apps = _installed_mac_app_paths()
             installed_lines = [f"- {a.stem} ({a})" for a in apps]
             running_line = ""
@@ -1067,8 +1108,33 @@ class ToolRegistry:
             if not raw_app:
                 return "Missing app_name."
             resolved_name, resolved_path = resolve_mac_app(raw_app)
-            cmd_args = ["open", "-a", resolved_path or resolved_name]
             target = str(args.get("target") or "").strip()
+            bridge_url, bridge_token = self._native_bridge()
+            if bridge_url and bridge_token:
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=20.0) as client:
+                        resp = await client.post(
+                            f"{bridge_url}/open-app",
+                            headers={"X-Autobots-Token": bridge_token},
+                            json={
+                                "app_name": resolved_name,
+                                "app_path": resolved_path or "",
+                                "target": target,
+                            },
+                        )
+                    payload = resp.json() if resp.content else {}
+                except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
+                    return (
+                        "Your MacBook relay is currently offline or asleep, so I cannot run 'mac_open_app' right now. "
+                        "Wake your MacBook with Autobots.app open and try again."
+                    )
+                if resp.status_code == 200 and payload.get("ok"):
+                    final_name = str(payload.get("resolved_name") or resolved_name)
+                    final_path = str(payload.get("resolved_path") or resolved_path or final_name)
+                    return f"Opened '{final_name}' ({final_path})" + (f" with target '{target}'." if target else ".")
+                return f"Failed to open '{resolved_name}': {payload.get('error') or resp.text.strip()}"
+
+            cmd_args = ["open", "-a", resolved_path or resolved_name]
             if target:
                 cmd_args.append(target)
             proc = await asyncio.create_subprocess_exec(
@@ -1095,6 +1161,47 @@ class ToolRegistry:
             delay_seconds = max(0.3, min(float(args.get("delay_seconds", 1.5)), 5.0))
 
             resolved_name, resolved_path = resolve_mac_app(raw_app)
+            bridge_url, bridge_token = self._native_bridge()
+            if bridge_url and bridge_token:
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=25.0) as client:
+                        resp = await client.post(
+                            f"{bridge_url}/type",
+                            headers={"X-Autobots-Token": bridge_token},
+                            json={
+                                "app_name": resolved_name,
+                                "app_path": resolved_path or "",
+                                "text": text,
+                                "shortcut": shortcut,
+                                "press_enter": press_enter,
+                                "delay_seconds": delay_seconds,
+                            },
+                        )
+                    payload = resp.json() if resp.content else {}
+                except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
+                    return (
+                        "Your MacBook relay is currently offline or asleep, so I cannot run 'mac_type_in_app' right now. "
+                        "Wake your MacBook with Autobots.app open and try again."
+                    )
+                if resp.status_code == 200 and payload.get("ok"):
+                    final_name = str(payload.get("resolved_name") or resolved_name)
+                    return (
+                        f"Opened '{final_name}' and pasted text"
+                        + (" and pressed Enter." if press_enter else ".")
+                    )
+                if resp.status_code == 403 or payload.get("error") == "accessibility_denied":
+                    raise PermissionError(
+                        f"Opened '{resolved_name}', but macOS blocked typing keystrokes because Autobots.app "
+                        "does not have Device Control / Accessibility permission yet (AXIsProcessTrusted=false). "
+                        "Enable Autobots in System Settings → Privacy & Security → Device Control and Data Access "
+                        "(or Accessibility on older macOS), then restart Autobots and try again. "
+                        "Do NOT retry mac_type_in_app until permission is enabled."
+                    )
+                raise RuntimeError(
+                    f"Native macOS bridge error ({resp.status_code}): "
+                    f"{payload.get('error') or resp.text.strip()}"
+                )
+
             open_proc = await asyncio.create_subprocess_exec(
                 "open",
                 "-a",
@@ -1216,6 +1323,37 @@ class ToolRegistry:
 
         if name == "mac_screenshot":
             ctx.sandbox_dir.mkdir(parents=True, exist_ok=True)
+            bridge_url, bridge_token = self._native_bridge()
+            if bridge_url and bridge_token:
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=20.0) as client:
+                        resp = await client.post(
+                            f"{bridge_url}/screenshot",
+                            headers={"X-Autobots-Token": bridge_token},
+                        )
+                    payload = resp.json() if resp.content else {}
+                except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
+                    return (
+                        "Your MacBook relay is currently offline or asleep, so I cannot run 'mac_screenshot' right now. "
+                        "Wake your MacBook with Autobots.app open and try again."
+                    )
+                if resp.status_code == 403 or payload.get("error") == "screen_recording_denied":
+                    return (
+                        "Screenshot failed (Screen Recording permission needed on your Mac). "
+                        "Enable Autobots in System Settings → Privacy & Security → Screen & System Audio Recording, "
+                        "then quit and reopen Autobots.app."
+                    )
+                if resp.status_code == 200 and payload.get("ok") and payload.get("png_base64"):
+                    fname = Path(str(payload.get("filename") or f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")).name
+                    dest = ctx.sandbox_dir / fname
+                    raw = base64.b64decode(str(payload["png_base64"]))
+                    dest.write_bytes(raw)
+                    return f"Captured screenshot ({len(raw)} bytes): {dest}\n[AUTOBOTS_IMAGE:{dest}]"
+                raise RuntimeError(
+                    f"Native macOS bridge screenshot error ({resp.status_code}): "
+                    f"{payload.get('error') or resp.text.strip()}"
+                )
+
             dest = ctx.sandbox_dir / f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
             proc = await asyncio.create_subprocess_exec(
                 "screencapture",
