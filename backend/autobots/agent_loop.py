@@ -200,6 +200,129 @@ class AgentRunner:
             delegate_fn=_delegate,
         )
 
+        final_text, model_used, provider_used, tool_trace, attachments = await self._execute_llm_loop(
+            bot_id=bot_id,
+            llm_messages=llm_messages,
+            tool_schemas=tool_schemas,
+            ctx=ctx,
+            policy=policy,
+            gemini_tier=gemini_tier,
+            media_parts=media_parts,
+            is_heartbeat=is_heartbeat,
+            max_iterations=max_iterations,
+        )
+
+        saved = await self.db.add_message(
+            sid,
+            bot_id,
+            "assistant",
+            final_text,
+            model_used=f"{provider_used}:{model_used}",
+            tool_calls=tool_trace,
+        )
+        await self.ws_hub.broadcast(
+            "chat_message",
+            {
+                **saved,
+                "provider": provider_used,
+            },
+        )
+        return {
+            "session_id": sid,
+            "bot_id": bot_id,
+            "text": final_text,
+            "model_used": model_used,
+            "provider": provider_used,
+            "tool_calls": tool_trace,
+            "attachments": attachments,
+        }
+
+    async def run_workspace_turn(
+        self,
+        bot_id: str,
+        thread_id: str,
+        workspace_id: str,
+        prompt: str,
+        shared_history: list[dict[str, str]],
+        extra_context: str = "",
+        policy_override: str | None = None,
+        max_iterations: int = 8,
+    ) -> dict[str, Any]:
+        """Run a collaborative Mate turn inside a shared multi-Mate Workspace thread."""
+        bot = self.bots.get_bot(bot_id)
+        if not bot:
+            raise KeyError(f"Bot '{bot_id}' not found.")
+
+        recalled = await self.memory.recall(bot_id, prompt, limit=4)
+        system_prompt = self._build_system_prompt(
+            bot, recalled, extra_context=extra_context, channel="workspace"
+        )
+        llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for m in shared_history:
+            if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip():
+                llm_messages.append({"role": m["role"], "content": str(m["content"])})
+        if not shared_history or shared_history[-1].get("content") != prompt:
+            llm_messages.append({"role": "user", "content": prompt})
+
+        enabled_tools = list(bot.get("enabled_tools") or [])
+        if self.tools.knowledge_mgr and "knowledge_search" not in enabled_tools:
+            enabled_tools.append("knowledge_search")
+        tool_schemas = self.tools.get_llm_schemas(enabled_tools)
+        policy = policy_override or bot.get("model_policy") or "auto"
+        gemini_tier = bot.get("gemini_tier") or "flash"
+
+        async def _delegate(target_id: str, task: str) -> str:
+            if target_id == bot_id:
+                return "Cannot delegate a task to yourself."
+            res = await self.run_turn(
+                bot_id=target_id,
+                user_message=task,
+                channel="delegate",
+                external_ref=f"{thread_id}:{target_id}",
+                max_iterations=5,
+            )
+            return f"[{target_id} ({res['model_used']})]:\n{res['text']}"
+
+        ctx = ToolExecutionContext(
+            bot_id=bot_id,
+            session_id=thread_id,
+            sandbox_dir=Path(bot["sandbox_dir"]),
+            workspace_id=workspace_id,
+            delegate_fn=_delegate,
+        )
+        final_text, model_used, provider_used, tool_trace, attachments = await self._execute_llm_loop(
+            bot_id=bot_id,
+            llm_messages=llm_messages,
+            tool_schemas=tool_schemas,
+            ctx=ctx,
+            policy=policy,
+            gemini_tier=gemini_tier,
+            media_parts=None,
+            is_heartbeat=False,
+            max_iterations=max_iterations,
+        )
+        return {
+            "bot_id": bot_id,
+            "text": final_text,
+            "model_used": model_used,
+            "provider": provider_used,
+            "tool_calls": tool_trace,
+            "attachments": attachments,
+        }
+
+    async def _execute_llm_loop(
+        self,
+        bot_id: str,
+        llm_messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+        ctx: ToolExecutionContext,
+        policy: str,
+        gemini_tier: str,
+        media_parts: list[dict[str, Any]] | None,
+        is_heartbeat: bool,
+        max_iterations: int,
+    ) -> tuple[str, str, str, list[dict[str, Any]], list[dict[str, str]]]:
+        sid = ctx.session_id
         tool_trace: list[dict[str, Any]] = []
         attachments: list[dict[str, str]] = []
         seen_attach: set[str] = set()
@@ -331,28 +454,4 @@ class AgentRunner:
                 seen_attach.add(att["path"])
                 attachments.append(att)
         final_text = cleaned_text or final_text
-
-        saved = await self.db.add_message(
-            sid,
-            bot_id,
-            "assistant",
-            final_text,
-            model_used=f"{provider_used}:{model_used}",
-            tool_calls=tool_trace,
-        )
-        await self.ws_hub.broadcast(
-            "chat_message",
-            {
-                **saved,
-                "provider": provider_used,
-            },
-        )
-        return {
-            "session_id": sid,
-            "bot_id": bot_id,
-            "text": final_text,
-            "model_used": model_used,
-            "provider": provider_used,
-            "tool_calls": tool_trace,
-            "attachments": attachments,
-        }
+        return final_text, model_used, provider_used, tool_trace, attachments

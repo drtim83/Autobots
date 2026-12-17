@@ -162,6 +162,113 @@ CREATE TABLE IF NOT EXISTS tool_runs (
     duration_ms INTEGER DEFAULT 0,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    icon TEXT DEFAULT '🚀',
+    description TEXT DEFAULT '',
+    brief TEXT DEFAULT '',
+    default_bot_id TEXT DEFAULT 'optimus',
+    bot_ids_json TEXT DEFAULT '["optimus","perceptor","wheeljack","ratchet","teletraan"]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_folders (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_ws_folders ON workspace_folders(workspace_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS workspace_threads (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    folder_id TEXT DEFAULT '',
+    title TEXT NOT NULL,
+    pinned INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_ws_threads ON workspace_threads(workspace_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS workspace_messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    sender_type TEXT NOT NULL,
+    sender_bot_id TEXT DEFAULT '',
+    content TEXT NOT NULL,
+    mentions_json TEXT DEFAULT '[]',
+    citations_json TEXT DEFAULT '[]',
+    tool_calls_json TEXT DEFAULT '[]',
+    model_used TEXT DEFAULT '',
+    handoff_from TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (thread_id) REFERENCES workspace_threads(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_ws_messages ON workspace_messages(thread_id, created_at);
+
+CREATE TABLE IF NOT EXISTS knowledge_docs (
+    id TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    source_type TEXT DEFAULT 'upload',
+    source_ref TEXT DEFAULT '',
+    mime_type TEXT DEFAULT 'text/plain',
+    char_count INTEGER DEFAULT 0,
+    chunk_count INTEGER DEFAULT 0,
+    enabled INTEGER DEFAULT 1,
+    storage_path TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_kb_scope ON knowledge_docs(scope_type, scope_id);
+
+CREATE TABLE IF NOT EXISTS knowledge_chunks (
+    id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    page_label TEXT DEFAULT '',
+    content TEXT NOT NULL,
+    FOREIGN KEY (doc_id) REFERENCES knowledge_docs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_kb_chunks_doc ON knowledge_chunks(doc_id, chunk_index);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+    id UNINDEXED,
+    doc_id UNINDEXED,
+    scope_type UNINDEXED,
+    scope_id UNINDEXED,
+    page_label UNINDEXED,
+    content,
+    content='knowledge_chunks',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER IF NOT EXISTS kb_chunks_ai AFTER INSERT ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(rowid, id, doc_id, scope_type, scope_id, page_label, content)
+    VALUES (new.rowid, new.id, new.doc_id, new.scope_type, new.scope_id, new.page_label, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS kb_chunks_ad AFTER DELETE ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, id, doc_id, scope_type, scope_id, page_label, content)
+    VALUES ('delete', old.rowid, old.id, old.doc_id, old.scope_type, old.scope_id, old.page_label, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS kb_chunks_au AFTER UPDATE ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, id, doc_id, scope_type, scope_id, page_label, content)
+    VALUES ('delete', old.rowid, old.id, old.doc_id, old.scope_type, old.scope_id, old.page_label, old.content);
+    INSERT INTO knowledge_chunks_fts(rowid, id, doc_id, scope_type, scope_id, page_label, content)
+    VALUES (new.rowid, new.id, new.doc_id, new.scope_type, new.scope_id, new.page_label, new.content);
+END;
 """
 
 

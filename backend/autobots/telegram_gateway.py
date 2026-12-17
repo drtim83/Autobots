@@ -153,6 +153,23 @@ class TelegramGateway:
             active = all_b[0]["id"] if all_b else "optimus"
         return active, stripped
 
+    def _resolve_target_bots(
+        self, chat_id: int, thread_id: int | None, text: str
+    ) -> tuple[list[str], str]:
+        """Resolve multi-@mention teams (e.g. '@perceptor @wheeljack ...') or fallback to single bot."""
+        stripped = (text or "").strip()
+        found: list[str] = []
+        for raw in re.findall(r"@([a-zA-Z0-9_-]+)", stripped):
+            cid = raw.lower()
+            if cid not in found and self.bots.get_bot(cid):
+                found.append(cid)
+            if len(found) >= 4:
+                break
+        if len(found) >= 2:
+            return found, stripped
+        single_bot, rem = self._resolve_target_bot(chat_id, thread_id, text)
+        return [single_bot], rem
+
     async def start(self) -> None:
         token = self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN").strip()
         if not token:
@@ -914,31 +931,42 @@ class TelegramGateway:
                         )
                         return
 
-        bot_id, cleaned_text = self._resolve_target_bot(
+        target_bots, cleaned_text = self._resolve_target_bots(
             chat.id, getattr(msg, "message_thread_id", None), raw_text
         )
         await chat.send_action("typing")
-        try:
-            res = await self.runner.run_turn(
-                bot_id=bot_id,
-                user_message=cleaned_text or raw_text,
-                channel="telegram",
-                external_ref=f"{chat.id}:{getattr(msg, 'message_thread_id', '')}",
-                media_parts=media_parts or None,
-            )
-            bot_obj = self.bots.get_bot(bot_id)
-            avatar = (bot_obj.get("avatar") if bot_obj else None) or "🤖"
-            header = f"{avatar} @{bot_id}\n{voice_prefix}"
-            for idx, chunk in enumerate(_chunk_text(header + res["text"])):
-                await msg.reply_text(chunk if idx == 0 else chunk)
-            for att in res.get("attachments") or []:
-                ap = Path(att["path"])
-                if not ap.is_file():
-                    continue
-                with open(ap, "rb") as fh:
-                    if att["kind"] == "photo":
-                        await msg.reply_photo(photo=fh, caption=ap.name)
-                    else:
-                        await msg.reply_document(document=fh, filename=ap.name)
-        except Exception as exc:
-            await msg.reply_text(f"Error from @{bot_id}: {exc}")
+        prior_notes: list[str] = []
+        ext_ref_base = f"{chat.id}:{getattr(msg, 'message_thread_id', '')}"
+        for idx_bot, bot_id in enumerate(target_bots):
+            try:
+                prompt_text = cleaned_text or raw_text
+                if prior_notes:
+                    prompt_text = (
+                        f"{prompt_text}\n\n[Previous Mate replies in this thread]\n"
+                        + "\n\n".join(prior_notes)
+                    )
+                res = await self.runner.run_turn(
+                    bot_id=bot_id,
+                    user_message=prompt_text,
+                    channel="telegram",
+                    external_ref=ext_ref_base,
+                    media_parts=(media_parts or None) if idx_bot == 0 else None,
+                )
+                prior_notes.append(f"@{bot_id}: {res['text']}")
+                bot_obj = self.bots.get_bot(bot_id)
+                avatar = (bot_obj.get("avatar") if bot_obj else None) or "🤖"
+                prefix = voice_prefix if idx_bot == 0 else ""
+                header = f"{avatar} @{bot_id}\n{prefix}"
+                for chunk in _chunk_text(header + res["text"]):
+                    await msg.reply_text(chunk)
+                for att in res.get("attachments") or []:
+                    ap = Path(att["path"])
+                    if not ap.is_file():
+                        continue
+                    with open(ap, "rb") as fh:
+                        if att["kind"] == "photo":
+                            await msg.reply_photo(photo=fh, caption=ap.name)
+                        else:
+                            await msg.reply_document(document=fh, filename=ap.name)
+            except Exception as exc:
+                await msg.reply_text(f"Error from @{bot_id}: {exc}")

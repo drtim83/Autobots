@@ -164,4 +164,80 @@ export const api = {
     }),
 
   getDoc: (slug: string) => req<{ slug: string; title: string; content: string }>(`/api/docs/${slug}`),
+
+  listWorkspaces: () => req<{ workspaces: import('./types').Workspace[] }>('/api/workspaces'),
+  createWorkspace: (body: {
+    name: string;
+    icon?: string;
+    description?: string;
+    brief?: string;
+    default_bot_id?: string;
+    bot_ids?: string[];
+  }) => req<import('./types').Workspace>('/api/workspaces', { method: 'POST', body: JSON.stringify(body) }),
+  updateWorkspace: (id: string, body: Record<string, unknown>) =>
+    req<import('./types').Workspace>(`/api/workspaces/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteWorkspace: (id: string) => req<{ deleted: string }>(`/api/workspaces/${id}`, { method: 'DELETE' }),
+
+  createFolder: (wsId: string, name: string) =>
+    req<import('./types').WorkspaceFolder>(`/api/workspaces/${wsId}/folders`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  deleteFolder: (folderId: string) => req<{ deleted: string }>(`/api/folders/${folderId}`, { method: 'DELETE' }),
+
+  createThread: (wsId: string, body: { title?: string; folder_id?: string }) =>
+    req<import('./types').WorkspaceThread>(`/api/workspaces/${wsId}/threads`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateThread: (threadId: string, body: Record<string, unknown>) =>
+    req<import('./types').WorkspaceThread>(`/api/threads/${threadId}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteThread: (threadId: string) => req<{ deleted: string }>(`/api/threads/${threadId}`, { method: 'DELETE' }),
+
+  listThreadMessages: (threadId: string) =>
+    req<{ messages: import('./types').WorkspaceMessage[] }>(`/api/threads/${threadId}/messages`),
+  sendThreadMessage: (threadId: string, content: string, policyOverride?: string) =>
+    req<{
+      user_message: import('./types').WorkspaceMessage;
+      replies: import('./types').WorkspaceMessage[];
+      thread: import('./types').WorkspaceThread;
+    }>(`/api/threads/${threadId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ content, policy_override: policyOverride || null }),
+    }),
+
+  listKnowledge: (scopeType?: 'workspace' | 'bot', scopeId?: string) => {
+    const qs = new URLSearchParams();
+    if (scopeType) qs.set('scope_type', scopeType);
+    if (scopeId) qs.set('scope_id', scopeId);
+    const q = qs.toString();
+    return req<{ docs: import('./types').KnowledgeDoc[] }>(`/api/knowledge${q ? `?${q}` : ''}`);
+  },
+  uploadKnowledge: (scopeType: 'workspace' | 'bot', scopeId: string, file: File, title = '') => {
+    const fd = new FormData();
+    fd.append('scope_type', scopeType);
+    fd.append('scope_id', scopeId);
+    if (title) fd.append('title', title);
+    fd.append('file', file);
+    return req<import('./types').KnowledgeDoc>('/api/knowledge/upload', { method: 'POST', body: fd });
+  },
+  addKnowledgeNote: (body: { scope_type: 'workspace' | 'bot'; scope_id: string; title: string; content: string }) =>
+    req<import('./types').KnowledgeDoc>('/api/knowledge/note', { method: 'POST', body: JSON.stringify(body) }),
+  importKnowledgeDrive: (body: { scope_type: 'workspace' | 'bot'; scope_id: string; file_id: string; title?: string }) =>
+    req<import('./types').KnowledgeDoc>('/api/knowledge/import-gdrive', { method: 'POST', body: JSON.stringify(body) }),
+  toggleKnowledgeDoc: (docId: string, enabled: boolean) =>
+    req<import('./types').KnowledgeDoc>(`/api/knowledge/${docId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteKnowledgeDoc: (docId: string) => req<{ deleted: string }>(`/api/knowledge/${docId}`, { method: 'DELETE' }),
+  searchKnowledge: (query: string, workspaceId = '', botId = '', limit = 6) => {
+    const qs = new URLSearchParams({ query, limit: String(limit) });
+    if (workspaceId) qs.set('workspace_id', workspaceId);
+    if (botId) qs.set('bot_id', botId);
+    return req<{ hits: import('./types').KnowledgeHit[] }>(`/api/knowledge/search?${qs.toString()}`);
+  },
 };

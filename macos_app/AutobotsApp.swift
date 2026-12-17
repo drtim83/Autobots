@@ -648,6 +648,27 @@ final class BackendManager: ObservableObject {
         return ok
     }
 
+    private func checkRelayHealthOnce() -> Bool {
+        let healthURL = URL(string: "http://127.0.0.1:\(port)/api/health")!
+        var req = URLRequest(url: healthURL)
+        req.timeoutInterval = 1.5
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               let data = data,
+               let str = String(data: data, encoding: .utf8),
+               str.contains("\"ok\":true"),
+               str.contains("\"mac_relay_connected\":true") {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.0)
+        return ok
+    }
+
     private func pythonHasDeps(_ pythonPath: String, env: [String: String]) -> Bool {
         guard FileManager.default.isExecutableFile(atPath: pythonPath) else { return false }
         let check = Process()
@@ -816,11 +837,13 @@ final class BackendManager: ObservableObject {
     private func runRelayLoop(vmUser: String, vmHost: String, sshKey: String, remotePort: Int) {
         let logPath = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.autobots/relay_ssh.log"
         while relayActive {
+            let startedAt = Date()
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
             proc.arguments = [
                 "-N",
                 "-i", sshKey,
+                "-o", "ConnectTimeout=10",
                 "-o", "ExitOnForwardFailure=yes",
                 "-o", "ServerAliveInterval=30",
                 "-o", "ServerAliveCountMax=3",
@@ -843,14 +866,15 @@ final class BackendManager: ObservableObject {
                     self.isReady = false
                     self.statusMessage = "Relay SSH launch failed: \(error.localizedDescription)"
                 }
-                Thread.sleep(forTimeInterval: 4.0)
+                Thread.sleep(forTimeInterval: 6.0)
                 continue
             }
 
+            Thread.sleep(forTimeInterval: 1.0)
             var signaledReady = false
             for _ in 0..<25 {
                 if !relayActive || !proc.isRunning { break }
-                if checkHealthOnce() {
+                if checkRelayHealthOnce() {
                     signaledReady = true
                     DispatchQueue.main.async {
                         self.isReady = true
@@ -868,11 +892,19 @@ final class BackendManager: ObservableObject {
             proc.waitUntilExit()
             self.relayProcess = nil
             if relayActive {
+                let errTail = (try? String(contentsOfFile: logPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let elapsed = Date().timeIntervalSince(startedAt)
+                let quickFail = elapsed < 5.0 || errTail.contains("Address already in use")
+                let waitSecs = quickFail ? 6.0 : 3.0
                 DispatchQueue.main.async {
                     self.isReady = false
-                    self.statusMessage = "Reconnecting Mac Relay to Azure (\(vmHost))..."
+                    if quickFail && !errTail.isEmpty {
+                        self.statusMessage = "Relay SSH error (retrying in \(Int(waitSecs))s):\n\(errTail.suffix(220))"
+                    } else {
+                        self.statusMessage = "Reconnecting Mac Relay to Azure (\(vmHost))..."
+                    }
                 }
-                Thread.sleep(forTimeInterval: 3.0)
+                Thread.sleep(forTimeInterval: waitSecs)
             }
         }
     }

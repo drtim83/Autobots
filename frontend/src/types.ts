@@ -183,3 +183,86 @@ export interface CronJob {
   next_run_at: string;
   last_result: string;
 }
+
+export interface WorkspaceFolder {
+  id: string;
+  workspace_id: string;
+  name: string;
+  sort_order: number;
+  created_at: string;
+}
+
+export interface WorkspaceThread {
+  id: string;
+  workspace_id: string;
+  folder_id: string;
+  title: string;
+  pinned: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  icon: string;
+  description: string;
+  brief: string;
+  default_bot_id: string;
+  bot_ids: string[];
+  folders: WorkspaceFolder[];
+  threads: WorkspaceThread[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CitationItem {
+  doc_id: string;
+  title: string;
+  page_label: string;
+  citation: string;
+  snippet: string;
+}
+
+export interface WorkspaceMessage {
+  id: string;
+  thread_id: string;
+  sender_type: 'user' | 'bot';
+  sender_bot_id: string;
+  content: string;
+  mentions: string[];
+  citations: CitationItem[];
+  tool_calls: Array<Record<string, unknown>>;
+  model_used: string;
+  handoff_from: string;
+  created_at: string;
+}
+
+export interface KnowledgeDoc {
+  id: string;
+  scope_type: 'workspace' | 'bot';
+  scope_id: string;
+  title: string;
+  filename: string;
+  source_type: string;
+  source_ref: string;
+  mime_type: string;
+  char_count: number;
+  chunk_count: number;
+  enabled: number;
+  created_at: string;
+}
+
+export interface KnowledgeHit {
+  chunk_id: string;
+  doc_id: string;
+  title: string;
+  filename: string;
+  scope_type: string;
+  scope_id: string;
+  page_label: string;
+  chunk_index: number;
+  citation: string;
+  snippet: string;
+  content: string;
+}

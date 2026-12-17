@@ -10,9 +10,11 @@ import {
   Settings,
   CheckSquare,
   ShieldAlert,
+  Layers,
 } from 'lucide-react';
 import { api } from './api';
 import type { ApprovalItem, DownloadState } from './types';
+import { WorkspacesPage } from './components/WorkspacesPage';
 import { SetupWizardPage } from './components/SetupWizardPage';
 import { BotsPage } from './components/BotsPage';
 import { SwarmPage } from './components/SwarmPage';
@@ -23,10 +25,10 @@ import { MemoryCronPage } from './components/MemoryCronPage';
 import { GuidePage } from './components/GuidePage';
 import { SettingsPage } from './components/SettingsPage';
 
-type NavKey = 'setup' | 'bots' | 'swarm' | 'chat' | 'studio' | 'models' | 'memory' | 'guide' | 'settings';
+type NavKey = 'workspaces' | 'setup' | 'bots' | 'swarm' | 'chat' | 'studio' | 'models' | 'memory' | 'guide' | 'settings';
 
 export function App() {
-  const [nav, setNav] = useState<NavKey>('setup');
+  const [nav, setNav] = useState<NavKey>('workspaces');
   const [health, setHealth] = useState<Record<string, unknown> | null>(null);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [downloads, setDownloads] = useState<Record<string, DownloadState>>({});
@@ -59,7 +61,7 @@ export function App() {
             setDownloads((prev) => ({ ...prev, [msg.data.id]: msg.data }));
           } else if (msg.type?.startsWith('approval')) {
             api.listApprovals('pending').then((a) => setApprovals(a.approvals));
-          } else if (msg.type?.startsWith('swarm')) {
+          } else if (msg.type?.startsWith('swarm') || msg.type === 'workspace_message') {
             setWsTick((t) => t + 1);
           }
         } catch {
@@ -87,10 +89,11 @@ export function App() {
   const tg = (health?.telegram || {}) as { running?: boolean; username?: string };
 
   const navItems: Array<{ id: NavKey; label: string; icon: typeof Bot; badge?: number }> = [
+    { id: 'workspaces', label: 'Workspaces (Mates)', icon: Layers, badge: approvals.length || undefined },
     { id: 'setup', label: 'Setup & Prerequisites', icon: CheckSquare },
     { id: 'bots', label: 'Bot Fleet', icon: Bot },
     { id: 'swarm', label: 'Swarm (/swarm)', icon: Network },
-    { id: 'chat', label: 'Live Console', icon: MessageSquare, badge: approvals.length || undefined },
+    { id: 'chat', label: 'Live Console', icon: MessageSquare },
     { id: 'studio', label: 'Tools & Skills Studio', icon: Wrench },
     { id: 'models', label: 'Local LLM (llama.cpp)', icon: Cpu },
     { id: 'memory', label: 'Memory & Cron', icon: Database },
@@ -177,6 +180,13 @@ export function App() {
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-6 md:p-8">
+        {nav === 'workspaces' && (
+          <WorkspacesPage
+            approvals={approvals}
+            wsTick={wsTick}
+            onRefreshApprovals={refreshGlobal}
+          />
+        )}
         {nav === 'setup' && <SetupWizardPage downloads={downloads} onRefreshGlobal={refreshGlobal} />}
         {nav === 'bots' && <BotsPage onChanged={refreshGlobal} />}
         {nav === 'swarm' && <SwarmPage wsTick={wsTick} />}

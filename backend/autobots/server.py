@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -25,6 +25,7 @@ from .custom_studio import CustomStudioManager, generate_tool_code
 from .db import Database
 from .gmail_watcher import GmailWatcher
 from .google_workspace import GoogleWorkspaceClient
+from .knowledge import KnowledgeManager
 from .library.curated_skills import CuratedSkillManager
 from .library.curated_tools import ToolRegistry, get_native_bridge
 from .llama_manager import LlamaManager
@@ -37,6 +38,7 @@ from .scheduler import ProactiveScheduler
 from .swarm import SwarmOrchestrator
 from .telegram_gateway import TelegramGateway
 from .voice_transcriber import VoiceTranscriber
+from .workspaces import WorkspaceManager
 from .ws_hub import WSHub
 
 
@@ -91,6 +93,64 @@ class LlamaStartReq(BaseModel):
     ctx_size: int | None = None
     gpu_layers: int | None = None
     port: int | None = None
+
+
+class WorkspaceCreateReq(BaseModel):
+    name: str
+    icon: str = "🚀"
+    description: str = ""
+    brief: str = ""
+    default_bot_id: str = "optimus"
+    bot_ids: list[str] | None = None
+
+
+class WorkspaceUpdateReq(BaseModel):
+    name: str | None = None
+    icon: str | None = None
+    description: str | None = None
+    brief: str | None = None
+    default_bot_id: str | None = None
+    bot_ids: list[str] | None = None
+
+
+class FolderReq(BaseModel):
+    name: str
+    sort_order: int = 10
+
+
+class ThreadCreateReq(BaseModel):
+    title: str = "New Thread"
+    folder_id: str = ""
+
+
+class ThreadUpdateReq(BaseModel):
+    title: str | None = None
+    folder_id: str | None = None
+    pinned: bool | None = None
+
+
+class WorkspaceMessageReq(BaseModel):
+    content: str
+    policy_override: str | None = None
+    max_handoffs: int = 2
+
+
+class KnowledgeNoteReq(BaseModel):
+    scope_type: str = "workspace"
+    scope_id: str
+    title: str
+    content: str
+
+
+class KnowledgeDriveImportReq(BaseModel):
+    scope_type: str = "workspace"
+    scope_id: str
+    file_id: str
+    title: str = ""
+
+
+class KnowledgeToggleReq(BaseModel):
+    enabled: bool
 
 
 class LlamaDeleteReq(BaseModel):
@@ -214,6 +274,9 @@ class AutobotsRuntime:
         self.google_workspace = GoogleWorkspaceClient(self.cfg_mgr)
         self.microsoft_workspace = MicrosoftWorkspaceClient(self.cfg_mgr)
         self.voice_transcriber = VoiceTranscriber(self.cfg_mgr)
+        self.knowledge = KnowledgeManager(
+            self.cfg_mgr, self.db, google_workspace=self.google_workspace
+        )
         self.tools = ToolRegistry(
             self.cfg_mgr,
             self.db,
@@ -222,6 +285,7 @@ class AutobotsRuntime:
             gmail_watcher=self.gmail_watcher,
             google_workspace=self.google_workspace,
             microsoft_workspace=self.microsoft_workspace,
+            knowledge_mgr=self.knowledge,
         )
         self.studio = CustomStudioManager(self.cfg_mgr, self.skills, self.router)
         self.runner = AgentRunner(
@@ -233,6 +297,9 @@ class AutobotsRuntime:
             self.memory,
             self.router,
             self.ws_hub,
+        )
+        self.workspaces = WorkspaceManager(
+            self.db, self.bots, self.runner, self.knowledge, self.ws_hub
         )
         self.swarm = SwarmOrchestrator(
             self.db, self.bots, self.runner, self.router, self.ws_hub
@@ -267,6 +334,7 @@ class AutobotsRuntime:
 
     async def startup(self, start_background: bool = True) -> None:
         await self.db.connect()
+        await self.workspaces.ensure_default_workspaces()
         if start_background:
             self.scheduler.start()
             if self.cfg_mgr.config.keep_mac_awake:
@@ -937,6 +1005,177 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         if not path or not path.exists():
             raise HTTPException(status_code=404, detail="Documentation page not found")
         return {"slug": slug, "title": path.name, "content": path.read_text(encoding="utf-8")}
+
+    # ── Collaborative Workspaces & Multi-Mate Threads ─────────────────────
+
+    @app.get("/api/workspaces")
+    async def list_workspaces() -> dict[str, Any]:
+        return {"workspaces": await rt.workspaces.list_workspaces()}
+
+    @app.post("/api/workspaces")
+    async def create_workspace(req: WorkspaceCreateReq) -> dict[str, Any]:
+        return await rt.workspaces.create_workspace(
+            name=req.name,
+            icon=req.icon,
+            description=req.description,
+            brief=req.brief,
+            default_bot_id=req.default_bot_id,
+            bot_ids=req.bot_ids,
+        )
+
+    @app.get("/api/workspaces/{ws_id}")
+    async def get_workspace(ws_id: str) -> dict[str, Any]:
+        ws = await rt.workspaces.get_workspace(ws_id)
+        if not ws:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        return ws
+
+    @app.put("/api/workspaces/{ws_id}")
+    async def update_workspace(ws_id: str, req: WorkspaceUpdateReq) -> dict[str, Any]:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        ws = await rt.workspaces.update_workspace(ws_id, patch)
+        if not ws:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        return ws
+
+    @app.delete("/api/workspaces/{ws_id}")
+    async def delete_workspace(ws_id: str) -> dict[str, Any]:
+        if not await rt.workspaces.delete_workspace(ws_id):
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        return {"deleted": ws_id}
+
+    @app.post("/api/workspaces/{ws_id}/folders")
+    async def create_folder(ws_id: str, req: FolderReq) -> dict[str, Any]:
+        if not await rt.workspaces.get_workspace(ws_id):
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        return await rt.workspaces.create_folder(ws_id, req.name, sort_order=req.sort_order)
+
+    @app.put("/api/folders/{folder_id}")
+    async def rename_folder(folder_id: str, req: FolderReq) -> dict[str, Any]:
+        fld = await rt.workspaces.rename_folder(folder_id, req.name)
+        if not fld:
+            raise HTTPException(status_code=404, detail="Folder not found")
+        return fld
+
+    @app.delete("/api/folders/{folder_id}")
+    async def delete_folder(folder_id: str) -> dict[str, Any]:
+        if not await rt.workspaces.delete_folder(folder_id):
+            raise HTTPException(status_code=404, detail="Folder not found")
+        return {"deleted": folder_id}
+
+    @app.get("/api/workspaces/{ws_id}/threads")
+    async def list_threads(ws_id: str) -> dict[str, Any]:
+        return {"threads": await rt.workspaces.list_threads(ws_id)}
+
+    @app.post("/api/workspaces/{ws_id}/threads")
+    async def create_thread(ws_id: str, req: ThreadCreateReq) -> dict[str, Any]:
+        if not await rt.workspaces.get_workspace(ws_id):
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        return await rt.workspaces.create_thread(ws_id, title=req.title, folder_id=req.folder_id)
+
+    @app.put("/api/threads/{thread_id}")
+    async def update_thread(thread_id: str, req: ThreadUpdateReq) -> dict[str, Any]:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        thr = await rt.workspaces.update_thread(thread_id, patch)
+        if not thr:
+            raise HTTPException(status_code=404, detail="Thread not found")
+        return thr
+
+    @app.delete("/api/threads/{thread_id}")
+    async def delete_thread(thread_id: str) -> dict[str, Any]:
+        if not await rt.workspaces.delete_thread(thread_id):
+            raise HTTPException(status_code=404, detail="Thread not found")
+        return {"deleted": thread_id}
+
+    @app.get("/api/threads/{thread_id}/messages")
+    async def list_thread_messages(thread_id: str) -> dict[str, Any]:
+        return {"messages": await rt.workspaces.list_messages(thread_id)}
+
+    @app.post("/api/threads/{thread_id}/messages")
+    async def send_thread_message(thread_id: str, req: WorkspaceMessageReq) -> dict[str, Any]:
+        try:
+            return await rt.workspaces.send_message(
+                thread_id=thread_id,
+                content=req.content,
+                policy_override=req.policy_override,
+                max_handoffs=req.max_handoffs,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    # ── Knowledge Base (RAG + Citations) ──────────────────────────────────
+
+    @app.get("/api/knowledge")
+    async def list_knowledge(scope_type: str | None = None, scope_id: str | None = None) -> dict[str, Any]:
+        return {"docs": await rt.knowledge.list_docs(scope_type=scope_type, scope_id=scope_id)}
+
+    @app.post("/api/knowledge/upload")
+    async def upload_knowledge(
+        scope_type: str = Form("workspace"),
+        scope_id: str = Form(...),
+        title: str = Form(""),
+        file: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        raw = await file.read()
+        try:
+            return await rt.knowledge.ingest_bytes(
+                scope_type=scope_type,
+                scope_id=scope_id,
+                filename=file.filename or "upload.txt",
+                raw_bytes=raw,
+                title=title,
+                mime_type=file.content_type or "",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/knowledge/note")
+    async def add_knowledge_note(req: KnowledgeNoteReq) -> dict[str, Any]:
+        try:
+            return await rt.knowledge.ingest_note(
+                scope_type=req.scope_type,
+                scope_id=req.scope_id,
+                title=req.title,
+                content=req.content,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/knowledge/import-gdrive")
+    async def import_knowledge_gdrive(req: KnowledgeDriveImportReq) -> dict[str, Any]:
+        try:
+            return await rt.knowledge.ingest_gdrive_file(
+                scope_type=req.scope_type,
+                scope_id=req.scope_id,
+                file_id=req.file_id,
+                title=req.title,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+    @app.patch("/api/knowledge/{doc_id}")
+    async def toggle_knowledge_doc(doc_id: str, req: KnowledgeToggleReq) -> dict[str, Any]:
+        doc = await rt.knowledge.toggle_doc(doc_id, req.enabled)
+        if not doc:
+            raise HTTPException(status_code=404, detail="Knowledge doc not found")
+        return doc
+
+    @app.delete("/api/knowledge/{doc_id}")
+    async def delete_knowledge_doc(doc_id: str) -> dict[str, Any]:
+        if not await rt.knowledge.delete_doc(doc_id):
+            raise HTTPException(status_code=404, detail="Knowledge doc not found")
+        return {"deleted": doc_id}
+
+    @app.get("/api/knowledge/search")
+    async def search_knowledge(
+        query: str, workspace_id: str = "", bot_id: str = "", limit: int = 6
+    ) -> dict[str, Any]:
+        hits = await rt.knowledge.search(
+            query=query, workspace_id=workspace_id, bot_id=bot_id, limit=limit
+        )
+        return {"hits": hits}
 
     # ── Static Frontend SPA Mount ─────────────────────────────────────────
     dist_dir = get_repo_root() / "frontend" / "dist"

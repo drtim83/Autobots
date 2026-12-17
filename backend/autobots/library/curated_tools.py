@@ -134,6 +134,7 @@ class ToolExecutionContext:
     bot_id: str
     session_id: str
     sandbox_dir: Path
+    workspace_id: str = ""
     swarm_run_id: str = ""
     delegate_fn: Callable[[str, str], Awaitable[str]] | None = None
 
@@ -150,6 +151,7 @@ class ToolRegistry:
         gmail_watcher: GmailWatcher | None = None,
         google_workspace: GoogleWorkspaceClient | None = None,
         microsoft_workspace: MicrosoftWorkspaceClient | None = None,
+        knowledge_mgr: Any = None,
     ) -> None:
         self.cfg_mgr = cfg_mgr
         self.db = db
@@ -158,6 +160,7 @@ class ToolRegistry:
         self.gmail_watcher = gmail_watcher
         self.google_workspace = google_workspace
         self.microsoft_workspace = microsoft_workspace
+        self.knowledge_mgr = knowledge_mgr
         self._builtin_specs = self._build_builtin_specs()
 
     def _native_bridge(self) -> tuple[str, str]:
@@ -641,6 +644,22 @@ class ToolRegistry:
                         "location": {"type": "string", "description": "Optional location/Teams link."},
                     },
                     "required": ["action"],
+                },
+            },
+            {
+                "name": "knowledge_search",
+                "source": "curated",
+                "category": "Knowledge",
+                "risk_level": "safe",
+                "description": "Search Workspace and Mate Knowledge Base documents (PDFs, notes, Google Drive imports) and return grounded excerpts with [Source: ...] citations.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Keywords or question to look up in Knowledge Base."},
+                        "scope": {"type": "string", "description": "'all' (default), 'workspace', or 'bot'."},
+                        "limit": {"type": "integer", "description": "Max passages to return (default 5)."},
+                    },
+                    "required": ["query"],
                 },
             },
         ]
@@ -1717,5 +1736,23 @@ class ToolRegistry:
                         location=str(args.get("location") or ""),
                     )
                 return f"Unknown ms_calendar action '{action}'."
+
+        if name == "knowledge_search":
+            if not self.knowledge_mgr:
+                return "Knowledge Base manager is not configured."
+            q = str(args.get("query") or "").strip()
+            if not q:
+                return "Missing search query."
+            scope = str(args.get("scope") or "all").strip().lower()
+            lim = max(1, min(int(args.get("limit") or 5), 12))
+            ws_id = "" if scope == "bot" else ctx.workspace_id
+            b_id = "" if scope == "workspace" else ctx.bot_id
+            hits = await self.knowledge_mgr.search(q, workspace_id=ws_id, bot_id=b_id, limit=lim)
+            if not hits:
+                return f"No Knowledge Base excerpts matched '{q}'."
+            return "\n\n".join(
+                f"{i}. {h['citation']} ({h['scope_type']})\n{h['content'][:900]}"
+                for i, h in enumerate(hits, 1)
+            )
 
         raise KeyError(f"Unknown tool: {name}")
