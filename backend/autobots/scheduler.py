@@ -179,7 +179,8 @@ class ProactiveScheduler:
             "UPDATE cron_jobs SET last_run_at = ?, next_run_at = ?, last_result = ? WHERE id = ?",
             (utc_now(), nxt, txt[:2000], job_id),
         )
-        if self._notify_cb and txt:
+        silent = txt.upper().startswith(("NO_ALERT", "CRON_OK", "HEARTBEAT_OK"))
+        if self._notify_cb and txt and not silent:
             await self._notify_cb(job["bot_id"], f"⏰ *Cron '{job['name']}' (@{job['bot_id']})*:\n{txt}")
         return {"job_id": job_id, "result": txt}
 

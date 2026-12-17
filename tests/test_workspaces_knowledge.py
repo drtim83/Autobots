@@ -405,3 +405,55 @@ def test_server_validation_and_bot_kb_cleanup(tmp_home: Path) -> None:
         assert del_b.status_code == 200
         assert client.get(f"/api/knowledge?scope_type=bot&scope_id={bid}").json()["docs"] == []
         assert not storage_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_silent_cron_skips_notify(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "cron.db")
+    await db.connect()
+    try:
+        bots = BotRegistry(cfg)
+        llama = LlamaManager(cfg)
+        router = LLMRouter(cfg, llama)
+        ws_hub = WSHub()
+        mem = MemoryManager(db, router)
+        tools = ToolRegistry(cfg, db, mem, ApprovalManager(db, ws_hub))
+        runner = AgentRunner(cfg, db, bots, CuratedSkillManager(cfg), tools, mem, router, ws_hub)
+        sched = ProactiveScheduler(db, bots, runner, llama, ws_hub)
+
+        notified: list[tuple[str, str]] = []
+
+        async def fake_notify(bot_id: str, msg: str) -> None:
+            notified.append((bot_id, msg))
+
+        sched.set_notifier(fake_notify)
+
+        responses = iter(
+            [
+                LLMResponse(text="NO_ALERT — still out of capacity", model_used="gemini", provider="gemini"),
+                LLMResponse(text="PROVISIONED: VM is ready!", model_used="gemini", provider="gemini"),
+            ]
+        )
+
+        async def fake_chat(messages=None, **_kw):
+            return next(responses)
+
+        monkeypatch.setattr(router, "chat", fake_chat)
+
+        job = await sched.create_job("bumblebee", "OCI Check", "0 */2 * * *", "Check OCI capacity")
+
+        res1 = await sched.run_job_now(job["id"])
+        assert res1["result"] == "NO_ALERT — still out of capacity"
+        assert notified == []
+        jobs = await sched.list_jobs()
+        assert jobs[0]["last_result"] == "NO_ALERT — still out of capacity"
+
+        res2 = await sched.run_job_now(job["id"])
+        assert res2["result"] == "PROVISIONED: VM is ready!"
+        assert len(notified) == 1
+        assert "PROVISIONED: VM is ready!" in notified[0][1]
+    finally:
+        await db.close()
