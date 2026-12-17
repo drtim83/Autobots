@@ -221,6 +221,7 @@ class TelegramGateway:
             self._last_error = ""
 
             self.approvals.set_telegram_notifier(self._notify_approval)
+            self.swarm.set_start_callback(self._notify_swarm_start)
             self.swarm.set_completion_callback(self._notify_swarm_done)
             self.scheduler.set_notifier(self._notify_scheduler)
         except Exception as exc:
@@ -287,11 +288,24 @@ class TelegramGateway:
             except Exception:
                 pass
 
-    async def _notify_swarm_done(self, run: dict[str, Any]) -> None:
-        if run.get("source_channel") != "telegram":
+    async def _notify_swarm_start(self, run: dict[str, Any]) -> None:
+        if run.get("source_channel") == "telegram":
             return
+        msg = (
+            f"🛸 Swarm started: {run['id']} (via {run.get('source_channel', 'web')})\n"
+            f"Coordinator: @{run.get('coordinator_bot_id', 'optimus')}\n"
+            f"Goal: {run.get('goal', '')}"
+        )
+        await self.send_owner_message(msg)
+
+    async def _notify_swarm_done(self, run: dict[str, Any]) -> None:
         chat_id = int(run["source_chat_id"]) if run.get("source_chat_id") else None
-        msg = f"🛸 Swarm {run['id']} ({run['status']})\nGoal: {run['goal']}\n\n{run.get('final_summary', '')}"
+        icon = "✅" if run.get("status") == "completed" else "❌"
+        msg = (
+            f"{icon} Swarm finished: {run['id']} ({run['status']})\n"
+            f"Goal: {run['goal']}\n\n"
+            f"{run.get('final_summary', '')}"
+        )
         await self.send_owner_message(msg, chat_id=chat_id)
 
     async def _notify_scheduler(self, _bot_id: str, msg: str) -> None:

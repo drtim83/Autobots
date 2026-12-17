@@ -408,7 +408,7 @@ def test_server_validation_and_bot_kb_cleanup(tmp_home: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_scheduler_silent_cron_skips_notify(
+async def test_scheduler_cron_notifies_start_and_finish(
     tmp_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = ConfigManager(tmp_home)
@@ -431,29 +431,101 @@ async def test_scheduler_silent_cron_skips_notify(
 
         sched.set_notifier(fake_notify)
 
-        responses = iter(
-            [
-                LLMResponse(text="NO_ALERT — still out of capacity", model_used="gemini", provider="gemini"),
-                LLMResponse(text="PROVISIONED: VM is ready!", model_used="gemini", provider="gemini"),
-            ]
-        )
-
         async def fake_chat(messages=None, **_kw):
-            return next(responses)
+            return LLMResponse(text="OUT_OF_CAPACITY at 23:59", model_used="gemini", provider="gemini")
 
         monkeypatch.setattr(router, "chat", fake_chat)
 
         job = await sched.create_job("bumblebee", "OCI Check", "0 */2 * * *", "Check OCI capacity")
-
         res1 = await sched.run_job_now(job["id"])
-        assert res1["result"] == "NO_ALERT — still out of capacity"
-        assert notified == []
-        jobs = await sched.list_jobs()
-        assert jobs[0]["last_result"] == "NO_ALERT — still out of capacity"
+        assert res1["result"] == "OUT_OF_CAPACITY at 23:59"
+        assert len(notified) == 2
+        assert notified[0][1].startswith("▶️ Cron started: 'OCI Check'")
+        assert notified[1][1].startswith("✅ Cron finished: 'OCI Check'")
+        assert "OUT_OF_CAPACITY at 23:59" in notified[1][1]
 
+        async def fail_chat(messages=None, **_kw):
+            raise RuntimeError("API timeout")
+
+        monkeypatch.setattr(router, "chat", fail_chat)
+        notified.clear()
         res2 = await sched.run_job_now(job["id"])
-        assert res2["result"] == "PROVISIONED: VM is ready!"
-        assert len(notified) == 1
-        assert "PROVISIONED: VM is ready!" in notified[0][1]
+        assert "API timeout" in res2["result"]
+        assert len(notified) == 2
+        assert notified[0][1].startswith("▶️ Cron started")
+        assert notified[1][1].startswith("❌ Cron failed")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_swarm_notifies_telegram_on_start_and_finish_from_web(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import json
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "swarm_notify.db")
+    await db.connect()
+    try:
+        bots = BotRegistry(cfg)
+        llama = LlamaManager(cfg)
+        router = LLMRouter(cfg, llama)
+        ws_hub = WSHub()
+        mem = MemoryManager(db, router)
+        approvals = ApprovalManager(db, ws_hub)
+        skills = CuratedSkillManager(cfg)
+        tools = ToolRegistry(cfg, db, mem, approvals)
+        runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, ws_hub)
+        swarm = SwarmOrchestrator(db, bots, runner, router, ws_hub)
+        tg = TelegramGateway(
+            cfg,
+            bots,
+            runner,
+            swarm,
+            approvals,
+            llama,
+            mem,
+            skills,
+            ProactiveScheduler(db, bots, runner, llama, ws_hub),
+        )
+
+        sent: list[tuple[str, int | None]] = []
+
+        async def fake_send(text: str, chat_id: int | None = None) -> None:
+            sent.append((text, chat_id))
+
+        monkeypatch.setattr(tg, "send_owner_message", fake_send)
+        swarm.set_start_callback(tg._notify_swarm_start)
+        swarm.set_completion_callback(tg._notify_swarm_done)
+
+        async def fake_chat(messages=None, **_kw):
+            last = (messages or [{}])[-1].get("content", "")
+            if "Return ONLY valid JSON array" in last:
+                return LLMResponse(
+                    text=json.dumps([{"worker_bot_id": "wheeljack", "title": "Check", "instruction": "Check status"}]),
+                    model_used="gemini",
+                    provider="gemini",
+                )
+            return LLMResponse(text="Final swarm deliverable ready.", model_used="gemini", provider="gemini")
+
+        monkeypatch.setattr(router, "chat", fake_chat)
+
+        run = await swarm.start_swarm(
+            goal="Verify swarm notifications",
+            coordinator_bot_id="optimus",
+            worker_bot_ids=["wheeljack"],
+            source_channel="web",
+        )
+        task = swarm._active_tasks.get(run["id"])
+        if task:
+            await asyncio.wait_for(task, timeout=10.0)
+
+        assert len(sent) == 2
+        assert sent[0][0].startswith("🛸 Swarm started:")
+        assert "(via web)" in sent[0][0]
+        assert sent[1][0].startswith("✅ Swarm finished:")
+        assert "Final swarm deliverable ready." in sent[1][0]
     finally:
         await db.close()

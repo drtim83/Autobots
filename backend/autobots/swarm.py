@@ -31,7 +31,13 @@ class SwarmOrchestrator:
         self.router = router
         self.ws_hub = ws_hub
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._start_cb: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         self._completion_cb: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+
+    def set_start_callback(
+        self, fn: Callable[[dict[str, Any]], Awaitable[None]] | None
+    ) -> None:
+        self._start_cb = fn
 
     def set_completion_callback(
         self, fn: Callable[[dict[str, Any]], Awaitable[None]] | None
@@ -130,7 +136,10 @@ class SwarmOrchestrator:
             self._execute_swarm(run_id, goal, coordinator_bot_id, workers, max_steps)
         )
         self._active_tasks[run_id] = task
-        return await self.get_run(run_id)  # type: ignore[return-value]
+        run_obj = await self.get_run(run_id)
+        if self._start_cb is not None and run_obj:
+            await self._start_cb(run_obj)
+        return run_obj  # type: ignore[return-value]
 
     async def stop_swarm(self, run_id: str) -> dict[str, Any]:
         task = self._active_tasks.get(run_id)
@@ -325,5 +334,9 @@ Goal: {goal}"""
             )
             await self._post_board(run_id, "system", "error", f"Swarm failed: {exc}")
             await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "failed"})
+            if self._completion_cb is not None:
+                full_run = await self.get_run(run_id)
+                if full_run:
+                    await self._completion_cb(full_run)
         finally:
             self._active_tasks.pop(run_id, None)

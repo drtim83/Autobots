@@ -168,20 +168,41 @@ class ProactiveScheduler:
             nxt = croniter(job["cron_expr"], now).get_next(datetime).isoformat()
         except Exception:
             nxt = ""
-        res = await self.runner.run_turn(
-            bot_id=job["bot_id"],
-            user_message=f"[Scheduled Cron: {job['name']}]\n{job['prompt']}",
-            channel="cron",
-            external_ref=f"cron:{job_id}",
-        )
+        if self._notify_cb:
+            await self._notify_cb(
+                job["bot_id"],
+                f"▶️ Cron started: '{job['name']}' (@{job['bot_id']})",
+            )
+        try:
+            res = await self.runner.run_turn(
+                bot_id=job["bot_id"],
+                user_message=f"[Scheduled Cron: {job['name']}]\n{job['prompt']}",
+                channel="cron",
+                external_ref=f"cron:{job_id}",
+            )
+        except Exception as exc:
+            err_txt = f"Error: {exc}"
+            await self.db.execute(
+                "UPDATE cron_jobs SET last_run_at = ?, next_run_at = ?, last_result = ? WHERE id = ?",
+                (utc_now(), nxt, err_txt[:2000], job_id),
+            )
+            if self._notify_cb:
+                await self._notify_cb(
+                    job["bot_id"],
+                    f"❌ Cron failed: '{job['name']}' (@{job['bot_id']})\n\n{exc}",
+                )
+            return {"job_id": job_id, "result": err_txt}
+
         txt = (res.get("text") or "").strip()
         await self.db.execute(
             "UPDATE cron_jobs SET last_run_at = ?, next_run_at = ?, last_result = ? WHERE id = ?",
             (utc_now(), nxt, txt[:2000], job_id),
         )
-        silent = txt.upper().startswith(("NO_ALERT", "CRON_OK", "HEARTBEAT_OK"))
-        if self._notify_cb and txt and not silent:
-            await self._notify_cb(job["bot_id"], f"⏰ *Cron '{job['name']}' (@{job['bot_id']})*:\n{txt}")
+        if self._notify_cb:
+            await self._notify_cb(
+                job["bot_id"],
+                f"✅ Cron finished: '{job['name']}' (@{job['bot_id']})\n\n{txt or '(no output)'}",
+            )
         return {"job_id": job_id, "result": txt}
 
     async def list_jobs(self) -> list[dict[str, Any]]:
