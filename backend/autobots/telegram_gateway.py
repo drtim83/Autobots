@@ -159,7 +159,7 @@ class TelegramGateway:
         """Resolve multi-@mention teams (e.g. '@perceptor @wheeljack ...') or fallback to single bot."""
         stripped = (text or "").strip()
         found: list[str] = []
-        for raw in re.findall(r"@([a-zA-Z0-9_-]+)", stripped):
+        for raw in re.findall(r"(?<![A-Za-z0-9._%+-])@([a-zA-Z0-9_-]+)", stripped):
             cid = raw.lower()
             if cid not in found and self.bots.get_bot(cid):
                 found.append(cid)

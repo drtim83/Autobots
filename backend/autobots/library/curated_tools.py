@@ -1744,6 +1744,8 @@ class ToolRegistry:
             if not q:
                 return "Missing search query."
             scope = str(args.get("scope") or "all").strip().lower()
+            if scope == "workspace" and not ctx.workspace_id:
+                return "No active workspace context for workspace-scoped search."
             lim = max(1, min(int(args.get("limit") or 5), 12))
             ws_id = "" if scope == "bot" else ctx.workspace_id
             b_id = "" if scope == "workspace" else ctx.bot_id

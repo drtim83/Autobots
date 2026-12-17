@@ -25,7 +25,7 @@ from .custom_studio import CustomStudioManager, generate_tool_code
 from .db import Database
 from .gmail_watcher import GmailWatcher
 from .google_workspace import GoogleWorkspaceClient
-from .knowledge import KnowledgeManager
+from .knowledge import MAX_KB_FILE_BYTES, KnowledgeManager
 from .library.curated_skills import CuratedSkillManager
 from .library.curated_tools import ToolRegistry, get_native_bridge
 from .llama_manager import LlamaManager
@@ -581,6 +581,7 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
     async def delete_bot(bot_id: str) -> dict[str, Any]:
         try:
             rt.bots.delete_bot(bot_id)
+            await rt.knowledge.delete_scope("bot", bot_id)
             return {"deleted": bot_id}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -1102,6 +1103,8 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     # ── Knowledge Base (RAG + Citations) ──────────────────────────────────
 
@@ -1117,6 +1120,11 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         file: UploadFile = File(...),
     ) -> dict[str, Any]:
         raw = await file.read()
+        if len(raw) > MAX_KB_FILE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds {MAX_KB_FILE_BYTES // (1024 * 1024)} MB limit.",
+            )
         try:
             return await rt.knowledge.ingest_bytes(
                 scope_type=scope_type,
@@ -1155,6 +1163,15 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
 
+    @app.get("/api/knowledge/search")
+    async def search_knowledge(
+        query: str, workspace_id: str = "", bot_id: str = "", limit: int = 6
+    ) -> dict[str, Any]:
+        hits = await rt.knowledge.search(
+            query=query, workspace_id=workspace_id, bot_id=bot_id, limit=limit
+        )
+        return {"hits": hits}
+
     @app.patch("/api/knowledge/{doc_id}")
     async def toggle_knowledge_doc(doc_id: str, req: KnowledgeToggleReq) -> dict[str, Any]:
         doc = await rt.knowledge.toggle_doc(doc_id, req.enabled)
@@ -1167,15 +1184,6 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         if not await rt.knowledge.delete_doc(doc_id):
             raise HTTPException(status_code=404, detail="Knowledge doc not found")
         return {"deleted": doc_id}
-
-    @app.get("/api/knowledge/search")
-    async def search_knowledge(
-        query: str, workspace_id: str = "", bot_id: str = "", limit: int = 6
-    ) -> dict[str, Any]:
-        hits = await rt.knowledge.search(
-            query=query, workspace_id=workspace_id, bot_id=bot_id, limit=limit
-        )
-        return {"hits": hits}
 
     # ── Static Frontend SPA Mount ─────────────────────────────────────────
     dist_dir = get_repo_root() / "frontend" / "dist"

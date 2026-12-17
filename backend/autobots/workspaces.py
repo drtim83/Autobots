@@ -14,7 +14,7 @@ from .knowledge import KnowledgeManager
 from .ws_hub import WSHub
 
 
-_MENTION_RE = re.compile(r"@([a-zA-Z0-9_-]+)")
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@([a-zA-Z0-9_-]+)")
 _HANDOFF_RE = re.compile(r"(?im)^\s*HANDOFF\s+@([a-zA-Z0-9_-]+)\s*:\s*(.+)$")
 
 
@@ -218,6 +218,7 @@ class WorkspaceManager:
         cur = await self.db.fetchone("SELECT id FROM workspaces WHERE id = ?", (ws_id,))
         if not cur:
             return False
+        await self.knowledge.delete_scope("workspace", ws_id)
         await self.db.execute("DELETE FROM workspaces WHERE id = ?", (ws_id,))
         return True
 
@@ -382,7 +383,11 @@ class WorkspaceManager:
         if not ws:
             raise KeyError(f"Workspace '{thr['workspace_id']}' not found.")
 
-        mentions = self.parse_mentions(content)
+        clean_content = (content or "").strip()
+        if not clean_content:
+            raise ValueError("Message content cannot be empty.")
+
+        mentions = self.parse_mentions(clean_content)
         targets = mentions[:] if mentions else [ws.get("default_bot_id") or "optimus"]
         # Validate targets exist
         targets = [t for t in targets if self.bots.get_bot(t)]
@@ -393,14 +398,14 @@ class WorkspaceManager:
         user_msg = await self._insert_message(
             thread_id=thread_id,
             sender_type="user",
-            content=content,
+            content=clean_content,
             mentions=targets,
         )
 
         # Auto-title brand-new threads from first user message
-        if (thr.get("title") or "").strip().lower() in ("new thread", "general thread"):
-            clean_title = re.sub(r"\s+", " ", content).strip()[:48]
-            if clean_title and thr.get("title", "").lower() == "new thread":
+        if (thr.get("title") or "").strip().lower() == "new thread":
+            clean_title = re.sub(r"\s+", " ", clean_content).strip()[:48]
+            if clean_title:
                 await self.db.execute(
                     "UPDATE workspace_threads SET title = ? WHERE id = ?",
                     (clean_title, thread_id),
@@ -412,7 +417,7 @@ class WorkspaceManager:
             if b:
                 roster_lines.append(f"- @{bid} ({b['name']}): {b['role']}")
 
-        queue: deque[tuple[str, str, str]] = deque((bid, "", content) for bid in targets)
+        queue: deque[tuple[str, str, str]] = deque((bid, "", clean_content) for bid in targets)
         replies: list[dict[str, Any]] = []
         handoff_count = 0
         max_total_turns = 5
@@ -423,18 +428,23 @@ class WorkspaceManager:
             shared_history: list[dict[str, str]] = []
             for m in recent:
                 if m["sender_type"] == "user":
-                    shared_history.append({"role": "user", "content": f"[User]: {m['content']}"})
+                    entry_role = "user"
+                    entry_content = f"[User]: {m['content']}"
                 else:
                     sender_b = m.get("sender_bot_id") or "bot"
                     if sender_b == bot_id:
-                        shared_history.append({"role": "assistant", "content": m["content"]})
+                        entry_role = "assistant"
+                        entry_content = m["content"]
                     else:
-                        shared_history.append(
-                            {"role": "user", "content": f"[@{sender_b}]: {m['content']}"}
-                        )
+                        entry_role = "user"
+                        entry_content = f"[@{sender_b}]: {m['content']}"
+                if shared_history and shared_history[-1]["role"] == entry_role and entry_role == "user":
+                    shared_history[-1]["content"] = f"{shared_history[-1]['content']}\n\n{entry_content}"
+                else:
+                    shared_history.append({"role": entry_role, "content": entry_content})
 
             kb_hits = await self.knowledge.search(
-                query=task_note or content,
+                query=task_note or clean_content,
                 workspace_id=ws["id"],
                 bot_id=bot_id,
                 limit=5,
@@ -458,17 +468,31 @@ class WorkspaceManager:
             turn_prompt = (
                 f"Handoff from @{handoff_from}: {task_note}"
                 if handoff_from
-                else task_note
+                else clean_content
             )
-            res = await self.runner.run_workspace_turn(
-                bot_id=bot_id,
-                thread_id=thread_id,
-                workspace_id=ws["id"],
-                prompt=turn_prompt,
-                shared_history=shared_history,
-                extra_context="\n\n".join(p for p in extra_parts if p),
-                policy_override=policy_override,
-            )
+            try:
+                res = await self.runner.run_workspace_turn(
+                    bot_id=bot_id,
+                    thread_id=thread_id,
+                    workspace_id=ws["id"],
+                    prompt=turn_prompt,
+                    shared_history=shared_history,
+                    extra_context="\n\n".join(p for p in extra_parts if p),
+                    policy_override=policy_override,
+                    append_prompt=bool(handoff_from),
+                )
+            except Exception as exc:
+                err_msg = await self._insert_message(
+                    thread_id=thread_id,
+                    sender_type="bot",
+                    sender_bot_id=bot_id,
+                    content=f"⚠️ Error from @{bot_id}: {exc}",
+                    model_used="error",
+                    handoff_from=handoff_from,
+                )
+                replies.append(err_msg)
+                continue
+
             citations_out = [
                 {
                     "doc_id": h["doc_id"],

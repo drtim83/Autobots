@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
@@ -101,6 +102,14 @@ class MacServiceManager:
         )
 
     def get_launch_agent_status(self) -> dict[str, Any]:
+        if sys.platform != "darwin":
+            return {
+                "supported": False,
+                "installed": False,
+                "loaded": False,
+                "plist_path": "",
+                "label": self.LAUNCHD_LABEL,
+            }
         installed = self.plist_path.is_file()
         loaded = False
         try:
@@ -115,6 +124,7 @@ class MacServiceManager:
         except Exception:
             loaded = False
         return {
+            "supported": True,
             "installed": installed,
             "loaded": loaded,
             "plist_path": str(self.plist_path),
@@ -122,6 +132,10 @@ class MacServiceManager:
         }
 
     def set_launch_agent(self, enabled: bool) -> dict[str, Any]:
+        if sys.platform != "darwin":
+            st = self.get_launch_agent_status()
+            st["warning"] = "LaunchAgent is only supported on macOS."
+            return st
         uid = os.getuid()
         domain_target = f"gui/{uid}/{self.LAUNCHD_LABEL}"
         if enabled:
@@ -148,6 +162,14 @@ class MacServiceManager:
         return self._caffeinate_proc is not None and self._caffeinate_proc.poll() is None
 
     def set_caffeinate(self, enabled: bool) -> dict[str, Any]:
+        if sys.platform != "darwin":
+            return {
+                "supported": False,
+                "running": False,
+                "pid": None,
+                "keep_mac_awake": False,
+                "warning": "caffeinate is only supported on macOS.",
+            }
         self.cfg_mgr.save_config({"keep_mac_awake": bool(enabled)})
         if enabled:
             if not self._is_caffeinate_running():
@@ -169,8 +191,16 @@ class MacServiceManager:
         return self.get_caffeinate_status()
 
     def get_caffeinate_status(self) -> dict[str, Any]:
+        if sys.platform != "darwin":
+            return {
+                "supported": False,
+                "running": False,
+                "pid": None,
+                "keep_mac_awake": False,
+            }
         running = self._is_caffeinate_running()
         return {
+            "supported": True,
             "running": running,
             "pid": self._caffeinate_proc.pid if running and self._caffeinate_proc else None,
             "keep_mac_awake": bool(self.cfg_mgr.config.keep_mac_awake),

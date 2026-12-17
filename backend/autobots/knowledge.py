@@ -17,8 +17,13 @@ from .config import ConfigManager, get_ssl_context
 from .db import Database, new_id, utc_now
 
 
-_WORD_RE = re.compile(r"[A-Za-z0-9_]{2,}")
+MAX_KB_FILE_BYTES = 15 * 1024 * 1024  # 15 MB cap to keep 1 GiB cloud VMs safe
+_WORD_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _escape_like(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _safe_filename(name: str) -> str:
@@ -133,6 +138,8 @@ class KnowledgeManager:
     ) -> dict[str, Any]:
         scope = "bot" if scope_type == "bot" else "workspace"
         sid = (scope_id or "global").strip()
+        if len(raw_bytes) > MAX_KB_FILE_BYTES:
+            raise ValueError(f"File exceeds {MAX_KB_FILE_BYTES // (1024 * 1024)} MB limit.")
         safe_name = _safe_filename(filename)
         doc_title = (title or Path(safe_name).stem or safe_name).strip()
 
@@ -218,10 +225,13 @@ class KnowledgeManager:
         meta = await gws._request(
             "GET",
             f"https://www.googleapis.com/drive/v3/files/{fid}",
-            params={"fields": "id,name,mimeType"},
+            params={"fields": "id,name,mimeType,size"},
         )
         name = str(meta.get("name") or fid)
         mime = str(meta.get("mimeType") or "application/octet-stream")
+        raw_size = int(meta.get("size") or 0)
+        if raw_size > MAX_KB_FILE_BYTES:
+            raise ValueError(f"Drive file exceeds {MAX_KB_FILE_BYTES // (1024 * 1024)} MB limit.")
         export_map = {
             "application/vnd.google-apps.document": ("text/plain", ".txt"),
             "application/vnd.google-apps.spreadsheet": ("text/csv", ".csv"),
@@ -251,6 +261,9 @@ class KnowledgeManager:
                 raw_bytes = resp.content
                 filename = name
                 out_mime = mime
+
+        if len(raw_bytes) > MAX_KB_FILE_BYTES:
+            raise ValueError(f"Drive file exceeds {MAX_KB_FILE_BYTES // (1024 * 1024)} MB limit.")
 
         return await self.ingest_bytes(
             scope_type=scope_type,
@@ -300,6 +313,28 @@ class KnowledgeManager:
         await self.db.execute("DELETE FROM knowledge_docs WHERE id = ?", (doc_id,))
         return True
 
+    async def delete_scope(self, scope_type: str, scope_id: str) -> int:
+        scope = "bot" if scope_type == "bot" else "workspace"
+        sid = (scope_id or "").strip()
+        if not sid:
+            return 0
+        docs = await self.db.fetchall(
+            "SELECT id FROM knowledge_docs WHERE scope_type = ? AND scope_id = ?",
+            (scope, sid),
+        )
+        count = 0
+        for d in docs:
+            if await self.delete_doc(d["id"]):
+                count += 1
+        scope_dir = self.cfg_mgr.home / "knowledge" / scope / sid
+        if scope_dir.is_dir():
+            try:
+                if not any(scope_dir.iterdir()):
+                    scope_dir.rmdir()
+            except Exception:
+                pass
+        return count
+
     async def search(
         self,
         query: str,
@@ -321,7 +356,8 @@ class KnowledgeManager:
             scope_sql = "(" + " OR ".join(clauses) + ")"
             scope_params = [val for pair in scopes for val in pair]
 
-        tokens = list(dict.fromkeys(_WORD_RE.findall(query or "")))[:12]
+        raw_q = (query or "").strip()
+        tokens = list(dict.fromkeys(_WORD_RE.findall(raw_q)))[:12]
         rows: list[dict[str, Any]] = []
         if tokens:
             fts_query = " OR ".join(f'"{t}"' for t in tokens)
@@ -343,9 +379,10 @@ class KnowledgeManager:
             except Exception:
                 rows = []
 
-        if not rows and tokens:
-            like_clauses = " OR ".join("c.content LIKE ?" for _ in tokens[:4])
-            like_params = [f"%{t}%" for t in tokens[:4]]
+        like_terms = tokens[:4] if tokens else ([raw_q[:32]] if raw_q else [])
+        if not rows and like_terms:
+            like_clauses = " OR ".join("c.content LIKE ? ESCAPE '\\'" for _ in like_terms)
+            like_params = [f"%{_escape_like(t)}%" for t in like_terms]
             rows = await self.db.fetchall(
                 f"""
                 SELECT

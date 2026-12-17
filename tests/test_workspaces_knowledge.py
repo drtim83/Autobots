@@ -14,7 +14,7 @@ from autobots.approvals import ApprovalManager
 from autobots.bot_registry import BotRegistry
 from autobots.config import ConfigManager
 from autobots.db import Database
-from autobots.knowledge import KnowledgeManager
+from autobots.knowledge import MAX_KB_FILE_BYTES, KnowledgeManager
 from autobots.library.curated_skills import CuratedSkillManager
 from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
 from autobots.llama_manager import LlamaManager
@@ -264,3 +264,144 @@ def test_workspaces_and_knowledge_rest_api(tmp_home: Path) -> None:
         assert client.delete(f"/api/knowledge/{doc_id}").status_code == 200
         assert client.delete(f"/api/threads/{thr_id}").status_code == 200
         assert client.delete(f"/api/folders/{fld_id}").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_bug_sweep_regressions(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "reg.db")
+    await db.connect()
+    try:
+        bots = BotRegistry(cfg)
+        llama = LlamaManager(cfg)
+        router = LLMRouter(cfg, llama)
+        ws_hub = WSHub()
+        mem = MemoryManager(db, router)
+        approvals = ApprovalManager(db, ws_hub)
+        skills = CuratedSkillManager(cfg)
+        kb = KnowledgeManager(cfg, db)
+        tools = ToolRegistry(cfg, db, mem, approvals, knowledge_mgr=kb)
+        runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, ws_hub)
+        wm = WorkspaceManager(db, bots, runner, kb, ws_hub)
+        tg = TelegramGateway(
+            cfg,
+            bots,
+            runner,
+            SwarmOrchestrator(db, bots, runner, router, ws_hub),
+            approvals,
+            llama,
+            mem,
+            skills,
+            ProactiveScheduler(db, bots, runner, llama, ws_hub),
+        )
+
+        # 1. Email addresses must NEVER trigger @bot mentions
+        assert wm.parse_mentions("email user@optimus.com and drtim83@outlook.com") == []
+        assert wm.parse_mentions("cc (@perceptor) and email test@wheeljack.io") == ["perceptor"]
+        tg_bots, _ = tg._resolve_target_bots(
+            123456789, None, "send invite to ceo@perceptor.com and hr@wheeljack.org"
+        )
+        assert len(tg_bots) == 1
+
+        # 2. Unicode + LIKE wildcards (_, %) in Knowledge Base search
+        unicode_doc = await kb.ingest_note(
+            scope_type="workspace",
+            scope_id="ws_uni",
+            title="MLOps 100% Spec",
+            content="人工智能系统部署在 Kuala_Lumpur，支持 100% 高可用。",
+        )
+        uni_hits = await kb.search("人工智能", workspace_id="ws_uni")
+        assert len(uni_hits) == 1
+        wild_hits = await kb.search("Kuala_Lumpur", workspace_id="ws_uni")
+        assert len(wild_hits) == 1
+        pct_hits = await kb.search("100%", workspace_id="ws_uni")
+        assert len(pct_hits) == 1
+        assert await kb.delete_scope("workspace", "ws_uni") == 1
+        assert not Path(unicode_doc["storage_path"]).exists()
+
+        # 3. No duplicate user prompt & multi-Mate partial error resilience
+        ws = await wm.create_workspace(
+            name="Resilience Lab",
+            bot_ids=["optimus", "wheeljack"],
+            default_bot_id="optimus",
+        )
+        thr_id = ws["threads"][0]["id"]
+        captured_calls: list[list[dict[str, str]]] = []
+
+        async def partial_fail_chat(messages, **_kw):
+            captured_calls.append([dict(m) for m in messages])
+            sys_txt = messages[0]["content"]
+            if sys_txt.startswith("You are Optimus (@optimus)"):
+                return LLMResponse(text="Optimus step complete.", model_used="gemini", provider="gemini")
+            raise RuntimeError("Simulated Mate 2 timeout")
+
+        monkeypatch.setattr(router, "chat", partial_fail_chat)
+
+        res = await wm.send_message(thr_id, "@optimus @wheeljack run resilient chain")
+        assert len(res["replies"]) == 2
+        assert res["replies"][0]["sender_bot_id"] == "optimus"
+        assert res["replies"][0]["content"] == "Optimus step complete."
+        assert res["replies"][1]["sender_bot_id"] == "wheeljack"
+        assert "Simulated Mate 2 timeout" in res["replies"][1]["content"]
+
+        # Verify user prompt was NOT duplicated at tail of Optimus's messages
+        opt_msgs = captured_calls[0]
+        user_turns = [m for m in opt_msgs if m["role"] == "user"]
+        assert len(user_turns) == 1
+        assert user_turns[0]["content"].count("run resilient chain") == 1
+
+        # Blank message check (must run while thread still exists)
+        with pytest.raises(ValueError, match="empty"):
+            await wm.send_message(thr_id, "   ")
+
+        # Deleting workspace cleans up scoped knowledge docs + files on disk
+        ws_note = await kb.ingest_note("workspace", ws["id"], "Temp Brief", "Secret workspace note")
+        assert Path(ws_note["storage_path"]).is_file()
+        assert await wm.delete_workspace(ws["id"]) is True
+        assert await kb.list_docs("workspace", ws["id"]) == []
+        assert not Path(ws_note["storage_path"]).exists()
+
+        # Oversized payload check
+        with pytest.raises(ValueError, match="limit"):
+            await kb.ingest_bytes("workspace", "ws_big", "huge.txt", b"x" * (MAX_KB_FILE_BYTES + 1))
+    finally:
+        await db.close()
+
+
+def test_server_validation_and_bot_kb_cleanup(tmp_home: Path) -> None:
+    app = create_app(home=tmp_home, start_background=False)
+    with TestClient(app) as client:
+        # Empty message returns 400
+        ws_list = client.get("/api/workspaces").json()["workspaces"]
+        thr_id = ws_list[0]["threads"][0]["id"]
+        empty_resp = client.post(f"/api/threads/{thr_id}/messages", json={"content": "   "})
+        assert empty_resp.status_code == 400
+
+        # Oversized upload returns 413
+        big_resp = client.post(
+            "/api/knowledge/upload",
+            data={"scope_type": "workspace", "scope_id": ws_list[0]["id"]},
+            files={"file": ("big.txt", b"a" * (MAX_KB_FILE_BYTES + 10), "text/plain")},
+        )
+        assert big_resp.status_code == 413
+
+        # Delete custom bot cleans up its scoped knowledge docs & file
+        b_resp = client.post(
+            "/api/bots",
+            json={"name": "KBTestBot", "role": "Tester", "avatar": "🧪"},
+        )
+        assert b_resp.status_code == 200
+        bid = b_resp.json()["id"]
+        up = client.post(
+            "/api/knowledge/upload",
+            data={"scope_type": "bot", "scope_id": bid},
+            files={"file": ("bot_note.md", b"Private knowledge for KBTestBot.", "text/markdown")},
+        )
+        assert up.status_code == 200
+        storage_path = Path(up.json()["storage_path"])
+        assert storage_path.is_file()
+
+        del_b = client.delete(f"/api/bots/{bid}")
+        assert del_b.status_code == 200
+        assert client.get(f"/api/knowledge?scope_type=bot&scope_id={bid}").json()["docs"] == []
+        assert not storage_path.exists()

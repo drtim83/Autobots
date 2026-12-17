@@ -9,6 +9,7 @@ __pycache__/
 !.env.example
 frontend/node_modules/
 frontend/dist/
+frontend/tsconfig.tsbuildinfo
 dist/
 *.dmg
 *.app/

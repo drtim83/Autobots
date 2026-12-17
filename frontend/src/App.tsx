@@ -85,8 +85,13 @@ export function App() {
     };
   }, []);
 
-  const llama = (health?.llama || {}) as { healthy?: boolean; system_ram_available_gb?: number };
+  const llama = (health?.llama || {}) as {
+    healthy?: boolean;
+    binary_found?: boolean;
+    system_ram_available_gb?: number;
+  };
   const tg = (health?.telegram || {}) as { running?: boolean; username?: string };
+  const macRelayConnected = health?.mac_relay_connected === true;
 
   const navItems: Array<{ id: NavKey; label: string; icon: typeof Bot; badge?: number }> = [
     { id: 'workspaces', label: 'Workspaces (Mates)', icon: Layers, badge: approvals.length || undefined },
@@ -151,14 +156,28 @@ export function App() {
         <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-3 space-y-1.5 text-[11px]">
           <div className="flex items-center justify-between">
             <span className="text-slate-400">llama-server</span>
-            <span className={llama.healthy ? 'text-emerald-400 font-semibold' : 'text-slate-500'}>
-              {llama.healthy ? 'ONLINE' : 'STOPPED'}
+            <span
+              className={
+                llama.healthy
+                  ? 'text-emerald-400 font-semibold'
+                  : llama.binary_found === false
+                    ? 'text-slate-400'
+                    : 'text-slate-500'
+              }
+            >
+              {llama.healthy ? 'ONLINE' : llama.binary_found === false ? 'CLOUD ONLY' : 'STOPPED'}
             </span>
           </div>
           <div className="flex items-center justify-between">
             <span className="text-slate-400">Telegram</span>
             <span className={tg.running ? 'text-sky-400 font-semibold' : 'text-slate-500'}>
               {tg.running ? `@${tg.username}` : 'OFFLINE'}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-slate-400">Mac Relay</span>
+            <span className={macRelayConnected ? 'text-emerald-400 font-semibold' : 'text-slate-500'}>
+              {macRelayConnected ? 'ONLINE' : 'OFFLINE'}
             </span>
           </div>
           {llama.system_ram_available_gb !== undefined && (
@@ -169,7 +188,9 @@ export function App() {
           )}
           {approvals.length > 0 && (
             <button
-              onClick={() => setNav('chat')}
+              onClick={() => {
+                if (nav !== 'chat' && nav !== 'workspaces') setNav('workspaces');
+              }}
               className="w-full mt-1 py-1 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 flex items-center justify-center gap-1 font-semibold"
             >
               <ShieldAlert className="w-3 h-3" /> {approvals.length} Approval Pending

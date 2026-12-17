@@ -91,20 +91,23 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
     return map;
   }, [bots]);
 
-  const loadAll = async (keepSelection = true) => {
+  const loadAll = async (keepWs = true, keepThread = true) => {
     try {
       const [wsRes, botsRes] = await Promise.all([api.listWorkspaces(), api.listBots()]);
       setWorkspaces(wsRes.workspaces);
       setBots(botsRes.bots);
       const targetWs =
-        (keepSelection && wsRes.workspaces.find((w) => w.id === selectedWsId)) ||
+        (keepWs && wsRes.workspaces.find((w) => w.id === selectedWsId)) ||
         wsRes.workspaces[0];
       if (targetWs) {
         setSelectedWsId(targetWs.id);
         const targetThr =
-          (keepSelection && targetWs.threads.find((t) => t.id === selectedThreadId)) ||
+          (keepThread && targetWs.threads.find((t) => t.id === selectedThreadId)) ||
           targetWs.threads[0];
-        if (targetThr) setSelectedThreadId(targetThr.id);
+        setSelectedThreadId(targetThr ? targetThr.id : '');
+      } else {
+        setSelectedWsId('');
+        setSelectedThreadId('');
       }
       if (botsRes.bots.length && !botsRes.bots.some((b) => b.id === kbBotId)) {
         setKbBotId(botsRes.bots[0].id);
@@ -115,7 +118,7 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
   };
 
   useEffect(() => {
-    loadAll(false);
+    loadAll(false, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -124,10 +127,18 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
       setMessages([]);
       return;
     }
+    let cancelled = false;
     api
       .listThreadMessages(selectedThreadId)
-      .then((res) => setMessages(res.messages))
-      .catch(() => {});
+      .then((res) => {
+        if (!cancelled) setMessages(res.messages);
+      })
+      .catch((err) => {
+        if (!cancelled) setErrorMsg(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedThreadId, wsTick]);
 
   const refreshKb = async () => {
@@ -145,6 +156,7 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
   };
 
   useEffect(() => {
+    setKbHits([]);
     refreshKb();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kbScopeType, kbBotId, currentWs?.id]);
@@ -170,53 +182,98 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
 
   const handleSaveWs = async () => {
     if (!currentWs) return;
-    await api.updateWorkspace(currentWs.id, {
-      description: editDesc,
-      brief: editBrief,
-      default_bot_id: editDefaultBot,
-      bot_ids: editBotIds,
-    });
-    setEditingWs(false);
-    await loadAll(true);
+    setErrorMsg('');
+    try {
+      await api.updateWorkspace(currentWs.id, {
+        description: editDesc,
+        brief: editBrief,
+        default_bot_id: editDefaultBot,
+        bot_ids: editBotIds,
+      });
+      setEditingWs(false);
+      await loadAll(true, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteWs = async () => {
+    if (!currentWs || workspaces.length <= 1) return;
+    if (!window.confirm(`Delete workspace "${currentWs.name}" and all its threads & workspace knowledge docs?`)) {
+      return;
+    }
+    setErrorMsg('');
+    try {
+      await api.deleteWorkspace(currentWs.id);
+      setEditingWs(false);
+      await loadAll(false, false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleCreateWs = async () => {
     if (!newWsName.trim()) return;
-    const created = await api.createWorkspace({
-      name: newWsName.trim(),
-      icon: newWsIcon.trim() || '🚀',
-      description: newWsDesc.trim(),
-      brief: newWsBrief.trim(),
-      bot_ids: bots.slice(0, 5).map((b) => b.id),
-    });
-    setShowNewWs(false);
-    setNewWsName('');
-    setNewWsDesc('');
-    setNewWsBrief('');
-    await loadAll(false);
-    setSelectedWsId(created.id);
-    setSelectedThreadId(created.threads[0]?.id || '');
+    setErrorMsg('');
+    try {
+      const created = await api.createWorkspace({
+        name: newWsName.trim(),
+        icon: newWsIcon.trim() || '🚀',
+        description: newWsDesc.trim(),
+        brief: newWsBrief.trim(),
+        bot_ids: bots.slice(0, 5).map((b) => b.id),
+      });
+      setShowNewWs(false);
+      setNewWsName('');
+      setNewWsDesc('');
+      setNewWsBrief('');
+      await loadAll(false, false);
+      setSelectedWsId(created.id);
+      setSelectedThreadId(created.threads[0]?.id || '');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleCreateFolder = async () => {
     if (!currentWs || !newFolderName.trim()) return;
-    await api.createFolder(currentWs.id, newFolderName.trim());
-    setNewFolderName('');
-    setShowFolderInput(false);
-    await loadAll(true);
+    setErrorMsg('');
+    try {
+      await api.createFolder(currentWs.id, newFolderName.trim());
+      setNewFolderName('');
+      setShowFolderInput(false);
+      await loadAll(true, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteFolder = async (folderId: string) => {
+    setErrorMsg('');
+    try {
+      await api.deleteFolder(folderId);
+      await loadAll(true, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleNewThread = async (folderId = '') => {
     if (!currentWs) return;
-    const thr = await api.createThread(currentWs.id, { title: 'New Thread', folder_id: folderId });
-    await loadAll(true);
-    setSelectedThreadId(thr.id);
+    setErrorMsg('');
+    try {
+      const thr = await api.createThread(currentWs.id, { title: 'New Thread', folder_id: folderId });
+      await loadAll(true, true);
+      setSelectedThreadId(thr.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleComposerChange = (val: string) => {
     setInput(val);
     const el = inputRef.current;
-    const cursor = el ? el.selectionStart || val.length : val.length;
+    const cursor = el?.selectionStart ?? val.length;
     const upto = val.slice(0, cursor);
     const match = upto.match(/(?:^|\s)@([a-zA-Z0-9_-]*)$/);
     setMentionQuery(match ? match[1].toLowerCase() : null);
@@ -224,13 +281,25 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
 
   const insertMention = (botId: string) => {
     const el = inputRef.current;
-    const cursor = el ? el.selectionStart || input.length : input.length;
+    const cursor = el?.selectionStart ?? input.length;
     const upto = input.slice(0, cursor);
     const after = input.slice(cursor);
-    const replaced = upto.replace(/@([a-zA-Z0-9_-]*)$/, `@${botId} `);
+    let replaced: string;
+    if (/(?:^|\s)@([a-zA-Z0-9_-]*)$/.test(upto)) {
+      replaced = upto.replace(/@([a-zA-Z0-9_-]*)$/, `@${botId} `);
+    } else {
+      const pad = upto && !/\s$/.test(upto) ? ' ' : '';
+      replaced = `${upto}${pad}@${botId} `;
+    }
+    const nextPos = replaced.length;
     setInput(replaced + after);
     setMentionQuery(null);
-    setTimeout(() => inputRef.current?.focus(), 0);
+    setTimeout(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(nextPos, nextPos);
+      }
+    }, 0);
   };
 
   const mentionCandidates = useMemo(() => {
@@ -256,7 +325,7 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
       await api.sendThreadMessage(selectedThreadId, text);
       const [msgRes] = await Promise.all([
         api.listThreadMessages(selectedThreadId),
-        loadAll(true),
+        loadAll(true, true),
       ]);
       setMessages(msgRes.messages);
     } catch (err) {
@@ -287,16 +356,21 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
   const handleAddNote = async () => {
     const targetId = kbScopeType === 'workspace' ? currentWs?.id || '' : kbBotId;
     if (!targetId || !noteTitle.trim() || !noteBody.trim()) return;
-    await api.addKnowledgeNote({
-      scope_type: kbScopeType,
-      scope_id: targetId,
-      title: noteTitle.trim(),
-      content: noteBody.trim(),
-    });
-    setNoteTitle('');
-    setNoteBody('');
-    setShowNoteForm(false);
-    await refreshKb();
+    setErrorMsg('');
+    try {
+      await api.addKnowledgeNote({
+        scope_type: kbScopeType,
+        scope_id: targetId,
+        title: noteTitle.trim(),
+        content: noteBody.trim(),
+      });
+      setNoteTitle('');
+      setNoteBody('');
+      setShowNoteForm(false);
+      await refreshKb();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleImportDrive = async () => {
@@ -325,8 +399,13 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
       setKbHits([]);
       return;
     }
-    const res = await api.searchKnowledge(kbSearchQ.trim(), currentWs?.id || '', kbBotId, 5);
-    setKbHits(res.hits);
+    setErrorMsg('');
+    try {
+      const res = await api.searchKnowledge(kbSearchQ.trim(), currentWs?.id || '', kbBotId, 5);
+      setKbHits(res.hits);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const currentThread = currentWs?.threads.find((t) => t.id === selectedThreadId) || null;
@@ -444,17 +523,26 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
             const fldThreads = (currentWs?.threads || []).filter((t) => t.folder_id === fld.id);
             return (
               <div key={fld.id} className="space-y-1">
-                <div className="flex items-center justify-between px-1.5 text-[11px] text-slate-400">
-                  <span className="flex items-center gap-1 font-medium">
-                    <Folder className="w-3 h-3" /> {fld.name}
+                <div className="group flex items-center justify-between px-1.5 text-[11px] text-slate-400">
+                  <span className="flex items-center gap-1 font-medium truncate">
+                    <Folder className="w-3 h-3 shrink-0" /> <span className="truncate">{fld.name}</span>
                   </span>
-                  <button
-                    onClick={() => handleNewThread(fld.id)}
-                    className="hover:text-white text-[11px]"
-                    title="New thread in folder"
-                  >
-                    +
-                  </button>
+                  <span className="flex items-center gap-1 shrink-0">
+                    <button
+                      onClick={() => handleNewThread(fld.id)}
+                      className="hover:text-white text-[11px]"
+                      title="New thread in folder"
+                    >
+                      +
+                    </button>
+                    <button
+                      onClick={() => handleDeleteFolder(fld.id)}
+                      className="hidden group-hover:inline text-slate-500 hover:text-rose-400"
+                      title="Delete folder (moves threads to Other Threads)"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </span>
                 </div>
                 {fldThreads.map((thr) => (
                   <div
@@ -474,8 +562,12 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                       <button
                         onClick={async (e) => {
                           e.stopPropagation();
-                          await api.updateThread(thr.id, { pinned: !thr.pinned });
-                          await loadAll(true);
+                          try {
+                            await api.updateThread(thr.id, { pinned: !thr.pinned });
+                            await loadAll(true, true);
+                          } catch (err) {
+                            setErrorMsg(err instanceof Error ? err.message : String(err));
+                          }
                         }}
                         className="text-slate-500 hover:text-amber-400"
                       >
@@ -484,8 +576,12 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                       <button
                         onClick={async (e) => {
                           e.stopPropagation();
-                          await api.deleteThread(thr.id);
-                          await loadAll(false);
+                          try {
+                            await api.deleteThread(thr.id);
+                            await loadAll(true, false);
+                          } catch (err) {
+                            setErrorMsg(err instanceof Error ? err.message : String(err));
+                          }
                         }}
                         className="text-slate-500 hover:text-rose-400"
                       >
@@ -509,11 +605,46 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                   <div
                     key={thr.id}
                     onClick={() => setSelectedThreadId(thr.id)}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs cursor-pointer truncate ${
-                      selectedThreadId === thr.id ? 'bg-slate-800 text-white' : 'text-slate-400 hover:bg-slate-800/40'
+                    className={`group flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                      selectedThreadId === thr.id
+                        ? 'bg-slate-800 text-white font-medium'
+                        : 'text-slate-400 hover:bg-slate-800/40 hover:text-slate-200'
                     }`}
                   >
-                    {thr.title}
+                    <span className="truncate flex items-center gap-1">
+                      {thr.pinned ? <Pin className="w-2.5 h-2.5 text-amber-400 shrink-0" /> : null}
+                      <span className="truncate">{thr.title}</span>
+                    </span>
+                    <span className="hidden group-hover:flex items-center gap-1 shrink-0">
+                      <button
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          try {
+                            await api.updateThread(thr.id, { pinned: !thr.pinned });
+                            await loadAll(true, true);
+                          } catch (err) {
+                            setErrorMsg(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                        className="text-slate-500 hover:text-amber-400"
+                      >
+                        <Pin className="w-3 h-3" />
+                      </button>
+                      <button
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          try {
+                            await api.deleteThread(thr.id);
+                            await loadAll(true, false);
+                          } catch (err) {
+                            setErrorMsg(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                        className="text-slate-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </span>
                   </div>
                 ))}
               </div>
@@ -632,9 +763,19 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                   ))}
                 </select>
               </div>
-              <button onClick={handleSaveWs} className="px-3 py-1.5 rounded bg-emerald-600 text-xs font-semibold text-white">
-                Save Workspace
-              </button>
+              <div className="flex items-center gap-2">
+                {workspaces.length > 1 && (
+                  <button
+                    onClick={handleDeleteWs}
+                    className="px-2.5 py-1.5 rounded bg-rose-600/20 hover:bg-rose-600/40 border border-rose-500/40 text-xs text-rose-300 flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3 h-3" /> Delete Workspace
+                  </button>
+                )}
+                <button onClick={handleSaveWs} className="px-3 py-1.5 rounded bg-emerald-600 text-xs font-semibold text-white">
+                  Save Workspace
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -651,8 +792,12 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                 <div className="flex gap-1.5 shrink-0">
                   <button
                     onClick={async () => {
-                      await api.approve(a.id);
-                      onRefreshApprovals();
+                      try {
+                        await api.approve(a.id);
+                        onRefreshApprovals();
+                      } catch (err) {
+                        setErrorMsg(err instanceof Error ? err.message : String(err));
+                      }
                     }}
                     className="px-2.5 py-1 rounded bg-emerald-600 text-white font-semibold"
                   >
@@ -660,8 +805,12 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                   </button>
                   <button
                     onClick={async () => {
-                      await api.deny(a.id);
-                      onRefreshApprovals();
+                      try {
+                        await api.deny(a.id);
+                        onRefreshApprovals();
+                      } catch (err) {
+                        setErrorMsg(err instanceof Error ? err.message : String(err));
+                      }
                     }}
                     className="px-2.5 py-1 rounded bg-rose-600/80 text-white"
                   >
@@ -876,7 +1025,10 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                   multiple
                   accept=".pdf,.docx,.md,.txt,.csv,.json,.py,.html"
                   className="hidden"
-                  onChange={(e) => handleFileUpload(e.target.files)}
+                  onChange={(e) => {
+                    handleFileUpload(e.target.files);
+                    e.target.value = '';
+                  }}
                 />
               </label>
               <button
@@ -976,8 +1128,12 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                     </span>
                     <button
                       onClick={async () => {
-                        await api.deleteKnowledgeDoc(d.id);
-                        await refreshKb();
+                        try {
+                          await api.deleteKnowledgeDoc(d.id);
+                          await refreshKb();
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        }
                       }}
                       className="text-slate-500 hover:text-rose-400 shrink-0"
                     >
@@ -990,8 +1146,12 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                     </span>
                     <button
                       onClick={async () => {
-                        await api.toggleKnowledgeDoc(d.id, !d.enabled);
-                        await refreshKb();
+                        try {
+                          await api.toggleKnowledgeDoc(d.id, !d.enabled);
+                          await refreshKb();
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        }
                       }}
                       className={`px-1.5 py-0.5 rounded font-semibold ${
                         d.enabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-500'

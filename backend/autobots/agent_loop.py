@@ -174,7 +174,9 @@ class AgentRunner:
             if m.get("role") != "system":
                 llm_messages.append({"role": m["role"], "content": m["content"]})
 
-        enabled_tools = bot.get("enabled_tools") or []
+        enabled_tools = list(bot.get("enabled_tools") or [])
+        if self.tools.knowledge_mgr and "knowledge_search" not in enabled_tools:
+            enabled_tools.append("knowledge_search")
         tool_schemas = self.tools.get_llm_schemas(enabled_tools)
         policy = policy_override or bot.get("model_policy") or "auto"
         gemini_tier = gemini_tier_override or bot.get("gemini_tier") or "flash"
@@ -247,6 +249,7 @@ class AgentRunner:
         extra_context: str = "",
         policy_override: str | None = None,
         max_iterations: int = 8,
+        append_prompt: bool = True,
     ) -> dict[str, Any]:
         """Run a collaborative Mate turn inside a shared multi-Mate Workspace thread."""
         bot = self.bots.get_bot(bot_id)
@@ -259,10 +262,22 @@ class AgentRunner:
         )
         llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in shared_history:
-            if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip():
-                llm_messages.append({"role": m["role"], "content": str(m["content"])})
-        if not shared_history or shared_history[-1].get("content") != prompt:
-            llm_messages.append({"role": "user", "content": prompt})
+            role = m.get("role")
+            txt = str(m.get("content") or "").strip()
+            if role in ("user", "assistant") and txt:
+                if len(llm_messages) > 1 and llm_messages[-1]["role"] == "user" and role == "user":
+                    llm_messages[-1]["content"] = f"{llm_messages[-1]['content']}\n\n{txt}"
+                else:
+                    llm_messages.append({"role": role, "content": txt})
+
+        has_user = any(m["role"] == "user" for m in llm_messages[1:])
+        clean_prompt = str(prompt or "").strip()
+        if (append_prompt or not has_user) and clean_prompt:
+            if len(llm_messages) > 1 and llm_messages[-1]["role"] == "user":
+                if llm_messages[-1]["content"] != clean_prompt:
+                    llm_messages[-1]["content"] = f"{llm_messages[-1]['content']}\n\n{clean_prompt}"
+            else:
+                llm_messages.append({"role": "user", "content": clean_prompt})
 
         enabled_tools = list(bot.get("enabled_tools") or [])
         if self.tools.knowledge_mgr and "knowledge_search" not in enabled_tools:

@@ -100,6 +100,9 @@ final class NativeMacBridge {
             }
             var noSigPipe: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handleClient(clientFD)
             }
@@ -887,6 +890,18 @@ final class BackendManager: ObservableObject {
             if !signaledReady && proc.isRunning && relayActive {
                 DispatchQueue.main.async {
                     self.statusMessage = "Waiting for Azure VM health over SSH tunnel..."
+                }
+                while relayActive && proc.isRunning && !signaledReady {
+                    Thread.sleep(forTimeInterval: 2.0)
+                    if !relayActive || !proc.isRunning { break }
+                    if checkRelayHealthOnce() {
+                        signaledReady = true
+                        DispatchQueue.main.async {
+                            self.isReady = true
+                            self.statusMessage = "Azure Cloud + Mac Relay Online"
+                        }
+                        break
+                    }
                 }
             }
             proc.waitUntilExit()
