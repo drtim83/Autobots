@@ -1,18 +1,18 @@
 # Custom Tools & Skills Authoring Guide
 
-*By Dr. Timothy Tok ([@drtim83](https://github.com/drtim83))*
+> *Created by **Dr. Timothy Tok ([@drtim83](https://github.com/drtim83))***
 
-Autobots ships with a **curated local library** of OpenClaw- and Hermes-inspired tools and skills. **Remote downloading from OpenClaw/ClawHub is intentionally excluded** so every capability running on your Mac remains local, private, and auditable.
+Autobots ships with a **curated local library** of tools and skills. **Remote downloading from unverified third-party skill registries is intentionally disabled** so every capability running on your machine or cloud VM stays private and auditable.
 
-Instead, you extend Autobots in two safe ways inside **Tools & Skills Studio**:
-1. **Manual Local Import** (`.md`, `.zip`, `.py` files from your disk)
-2. **Guided Skill & Tool Creators** (with optional AI drafting and an isolated **Dry-Run Test Sandbox**)
+Extend Autobots in two safe ways inside **Tools & Skills Studio**:
+1. **Manual Local Import** (`.md`, `.zip`, `.py` files from disk)
+2. **Guided Skill & Tool Creators** (with AI drafting, AST security inspection, and a 15-second **Dry-Run Test Sandbox**)
 
 ---
 
 ## Part A: Creating or Importing Skills (`SKILL.md`)
 
-A **Skill** is a Markdown playbook (`SKILL.md`) with YAML frontmatter teaching a bot *how* to execute a recurring workflow.
+A **Skill** is a Markdown playbook (`SKILL.md`) with YAML frontmatter teaching a Mate *how* to execute a recurring workflow.
 
 ### `SKILL.md` Template
 ```markdown
@@ -23,6 +23,7 @@ category: Productivity
 origin_inspiration: Custom Workflow
 recommended_tools:
   - memory_recall
+  - knowledge_search
   - file_read
   - memory_store
 ---
@@ -33,29 +34,24 @@ recommended_tools:
 Use whenever the user asks for a weekly status report or portfolio summary.
 
 ## Step-by-Step Instructions
-1. Query `memory_recall` for recent project milestones.
+1. Query `memory_recall` and `knowledge_search` for recent milestones and specs.
 2. Read relevant status files in the workspace via `file_read`.
-3. Present a 3-section brief: Highlights, Risks, Next Actions.
+3. Present a 3-section brief: Highlights, Risks, Next Actions with `[Source: ...]` citations.
 ```
 
-### Importing Locally
-- Open **Tools & Skills Studio → Manual Local Import**.
-- Choose a `.md` file or a `.zip` archive containing `SKILL.md`.
-- Autobots automatically parses frontmatter and scans for risky shell patterns (e.g., `curl | bash`, `.env` credential references) before letting you confirm and assign to bots.
-
-### Guided Skill Creator
-- Open **Tools & Skills Studio → Guided Skill Creator**.
-- Optionally enter a plain-English idea and click **Draft with AI** to auto-populate the title, triggers, recommended tools, and steps, then customize and save.
+### Importing & Authoring
+- **Manual Import:** Open **Tools & Skills Studio → Manual Local Import** with a `.md` file or `.zip` containing `SKILL.md`. Autobots scans for risky shell patterns (e.g., `curl | bash`, `.env` exposure) before saving.
+- **Guided Skill Creator:** Enter a plain-English idea and click **Draft with AI** to auto-generate triggers, recommended tools, and steps, then customize and assign to Mates.
 
 ---
 
 ## Part B: Creating or Importing Custom Python Tools (`.py`)
 
-A **Custom Tool** is a Python module saved in `~/.autobots/custom/tools/<name>.py` that exports:
+Custom tools live in `~/.autobots/custom/tools/<name>.py` and export:
 1. **`TOOL_SPEC`** (`dict` with `name`, `description`, `category`, `risk_level`, `parameters` JSON Schema)
-2. **`run(args: dict, ctx: dict) -> str`** (sync or async function)
+2. **`run(args: dict, ctx: dict) -> str`** (synchronous **or** `async def run(...)`)
 
-### Custom Python Tool Template
+### Example 1: Synchronous Custom Tool
 ```python
 """Custom Autobots Tool: word_counter"""
 
@@ -67,10 +63,7 @@ TOOL_SPEC = {
     "parameters": {
         "type": "object",
         "properties": {
-            "text": {
-                "type": "string",
-                "description": "Text to analyze",
-            }
+            "text": {"type": "string", "description": "Text to analyze"},
         },
         "required": ["text"],
     },
@@ -79,12 +72,52 @@ TOOL_SPEC = {
 
 def run(args: dict, ctx: dict) -> str:
     text = str(args.get("text", ""))
-    words = len(text.split())
-    return f"Words: {words}, Characters: {len(text)}"
+    return f"Words: {len(text.split())}, Characters: {len(text)}"
 ```
 
-### Guided Tool Creator & Dry-Run Sandbox
-1. Go to **Tools & Skills Studio → Guided Tool Creator + Sandbox**.
-2. Pick **Python**, **CLI Wrapper**, or **HTTP/Webhook**, add parameters visually, and select `safe` vs `requires_approval`.
-3. Click **Generate Python Tool Code →**, enter sample JSON arguments, and click **Dry-Run Test**. Autobots runs your code inside an isolated temporary directory with a 15-second timeout before you ever save or assign it to a bot.
-4. For `.py` files imported manually, Autobots runs a Python **AST security inspection** flagging imports (`subprocess`, `os`, `socket`, `httpx`) and dynamic `eval`/`exec` calls so you always stay in control.
+### Example 2: Async / Non-Blocking SDK or HTTP Check Tool (Great for 24/7 Cron!)
+If your custom tool calls a blocking SDK or external API, wrap it with `asyncio.to_thread(...)` so FastAPI stays responsive, and return structured prefixes (e.g., `UNCHANGED:` vs. `ALERT:`) so a scheduled cron prompt can reply `NO_ALERT` when quiet:
+
+```python
+"""Custom Autobots Tool: service_health_probe"""
+
+import asyncio
+import httpx
+
+TOOL_SPEC = {
+    "name": "service_health_probe",
+    "category": "CloudOps",
+    "risk_level": "safe",
+    "description": "Checks an internal HTTP health endpoint for 24/7 Cron monitoring.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "Health endpoint URL"},
+        },
+        "required": ["url"],
+    },
+}
+
+
+async def run(args: dict, ctx: dict) -> str:
+    url = str(args.get("url", "")).strip()
+    if not url:
+        return "ERROR: Missing url."
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(url)
+    if resp.status_code == 200:
+        return f"OK: {url} returned HTTP 200."
+    return f"ALERT: {url} returned HTTP {resp.status_code}."
+```
+
+Then pair it in **Memory & Cron** (`0 */2 * * *`):
+> *"Call `service_health_probe`. If it starts with `OK:`, reply strictly starting with `NO_ALERT — ` + the status so Telegram isn't spammed. Otherwise report the full alert without `NO_ALERT`."*
+
+---
+
+## Guided Tool Creator, AST Security Inspection & Dry-Run Sandbox
+
+1. Open **Tools & Skills Studio → Guided Tool Creator + Sandbox**.
+2. Choose **Python**, **CLI Wrapper**, or **HTTP/Webhook**, define parameters, and pick `safe` vs. `requires_approval`.
+3. Click **Generate Python Tool Code →**, supply sample JSON args, and click **Dry-Run Test**. Autobots executes it in an isolated temp directory with a 15-second timeout before saving or assigning to bots.
+4. For manually imported `.py` files, Autobots runs Python **AST inspection** flagging sensitive imports (`subprocess`, `os`, `socket`, `httpx`) and `eval`/`exec` calls for review.

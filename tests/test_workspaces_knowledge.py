@@ -296,7 +296,7 @@ async def test_bug_sweep_regressions(tmp_home: Path, monkeypatch: pytest.MonkeyP
         )
 
         # 1. Email addresses must NEVER trigger @bot mentions
-        assert wm.parse_mentions("email user@optimus.com and drtim83@outlook.com") == []
+        assert wm.parse_mentions("email user@optimus.com and user@example.com") == []
         assert wm.parse_mentions("cc (@perceptor) and email test@wheeljack.io") == ["perceptor"]
         tg_bots, _ = tg._resolve_target_bots(
             123456789, None, "send invite to ceo@perceptor.com and hr@wheeljack.org"

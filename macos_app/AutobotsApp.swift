@@ -618,7 +618,7 @@ final class BackendManager: ObservableObject {
                 return resPath
             }
         }
-        return "/Users/drtimothytok/.gemini/antigravity/scratch/Autobots"
+        return FileManager.default.currentDirectoryPath
     }
 
     private func findUvPath() -> String? {

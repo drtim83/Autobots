@@ -1,46 +1,60 @@
-# Autobots — Prerequisites & Apple Silicon Sizing Guide
+# Autobots — Prerequisites & Hardware Sizing Guide
 
-*By Dr. Timothy Tok ([@drtim83](https://github.com/drtim83))*
+> *Created by **Dr. Timothy Tok ([@drtim83](https://github.com/drtim83))***
 
 ---
 
 ## 1. Software Prerequisites
 
-Autobots includes a built-in **Setup & Prerequisites** page (`autobots doctor` in CLI) that automatically inspects your Mac and guides you through installing or configuring each component:
+Autobots includes a built-in **Setup & Prerequisites** page (`autobots doctor` in CLI) that inspects your environment and guides setup:
 
 | Component | Required? | Purpose | How to Install / Configure |
 | :--- | :--- | :--- | :--- |
-| **macOS 13+** (Apple Silicon recommended) | Yes | Native `.app` & Metal GPU acceleration | Built into macOS |
-| **Homebrew** | Recommended | Installs `llama.cpp` cleanly | `/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"` |
-| **Python 3.11+ & `uv`** | Yes (CLI/Dev) | Runs `autobots-core` FastAPI backend | `brew install uv` |
-| **`llama.cpp` (`llama-server`)** | For Local LLM | Serves `.gguf` models locally on Metal GPU | One-click inside Setup Wizard or `brew install llama.cpp` |
-| **Local `.gguf` Model** | For Local LLM | Offline, $0 inference & heartbeats | 1-click download in Setup Wizard (saved to `~/.autobots/models/`) |
-| **Google Gemini API Key** | For Cloud / Heavy Tasks | Reasoning, coding, long context, Telegram photos/voice | Get key from Google AI Studio (`aistudio.google.com`) and save in Setup |
-| **Telegram Bot Token & User ID** | For Telegram Control | Command bots, launch `/swarm`, approve risky actions | Create bot with `@BotFather`; get your ID with `@userinfobot` |
+| **macOS 13+** or **Ubuntu 22.04/24.04+** | Yes | Host OS (macOS `.app` or Linux 24/7 service) | Native OS |
+| **Python 3.11+ & `uv`** | Yes (CLI / Server) | Runs `autobots` FastAPI + SQLite/FTS5 core | `curl -LsSf https://astral.sh/uv/install.sh \| sh` or `brew install uv` |
+| **Node.js 18+** | For UI build | Compiles React + Vite frontend bundle | `brew install node` / `apt install nodejs` |
+| **Google Gemini API Key** | Recommended (or local GGUF) | Reasoning, coding, web search, audio/image inputs | Google AI Studio (`aistudio.google.com`) → save in Setup |
+| **`llama.cpp` (`llama-server`) & `.gguf` Model** | For 100% Local LLM | Offline, \$0 inference & local heartbeats | 1-click install inside Setup Wizard or `brew install llama.cpp` |
+| **Telegram Bot Token & User ID** | For Telegram Control | Multi-`@mention` chat, voice notes, approvals, alerts | `@BotFather` + `@userinfobot` → save in Setup |
+| **Google OAuth Client (`client_secret_*.json`)** | Optional | Gmail, Google Calendar, Drive, Docs, Sheets, Slides | Google Cloud Console (Desktop App OAuth) |
+| **Azure App Registration (`client_id`)** | Optional | Microsoft Outlook & M365 Graph email/calendar | Azure Portal → App registrations (PKCE public/web) |
+| **`whisper-cli` + `ffmpeg`** | Optional (macOS local) | Offline Telegram voice-note transcription (falls back to Gemini audio if absent) | `brew install whisper-cpp ffmpeg` |
 
-> You only need **either** a local GGUF model **or** a Gemini API key to start chatting—though having both unlocks Autobots' full **Hybrid `auto` Router**.
+> You only need **either** a Gemini API key **or** a local `.gguf` model to start—having both unlocks Autobots' Hybrid `auto` Router.
 
 ---
 
-## 2. Apple Silicon RAM & Model Sizing Guide (8 GB vs 16 GB+)
+## 2. Apple Silicon RAM & Local Model Sizing (8 GB vs. 16 GB+)
 
-### 8 GB Unified Memory (e.g., Apple M1/M2 8 GB)
+### 8 GB Unified Memory (M1 / M2 / M3)
 - **Target GGUF size:** **1.1 GB – 2.5 GB** (`Q4_K_M`, 1.5B–3B parameters)
-- **Recommended Models (available in Setup Wizard):**
-  - `Qwen 2.5 3B Instruct (Q4_K_M)` (~2.0 GB) — great balance of speed & tool use
-  - `Qwen 2.5 1.5B Instruct (Q4_K_M)` (~1.1 GB) — ultra-fast $0 heartbeats
-  - `Nomic Embed Text v1.5 (Q4_K_M)` (~84 MB) — local semantic memory vectors
-- **Autobots 8 GB Safeguards:**
-  - `LLMRouter` enforces `asyncio.Semaphore(1)` around local `llama-server` requests so parallel `/swarm` workers never trigger unified-memory swap storms.
-  - Native Swift `Autobots.app` consumes ~50 MB RAM instead of Electron's 500 MB.
+- **Recommended Models (Setup Wizard catalog):**
+  - `Qwen 2.5 3B Instruct (Q4_K_M)` (~2.0 GB) — strong balance of speed & tool use
+  - `Qwen 2.5 1.5B Instruct (Q4_K_M)` (~1.1 GB) — ultra-fast \$0 heartbeats
+  - `Nomic Embed Text v1.5 (Q4_K_M)` (~84 MB) — optional local semantic memory vectors
+- **Built-in 8 GB Safeguards:**
+  - `LLMRouter` enforces `asyncio.Semaphore(1)` around local `llama-server` calls so parallel `/swarm` workers never trigger unified-memory swap storms.
+  - Native Swift `Autobots.app` consumes ~50 MB RAM instead of heavy Electron wrappers.
 
 ### 16 GB+ Unified Memory
 - Comfortably runs `7B–8B Q4_K_M` GGUFs (`-ngl 99`, `-c 8192`) alongside background workers.
 
 ---
 
-## 3. Verifying from Terminal
+## 3. Lightweight Linux Cloud VM Sizing (24/7 Hosting)
+
+Autobots runs cleanly on an entry-level **1 GiB RAM / 2 vCPU Ubuntu 24.04 VM** when paired with cloud Gemini inference (`llama-server` not needed on the VM):
+
+- Add **2 GiB swap** (`/swapfile`) on 1 GiB instances so `uv pip install` and PDF parsing (`pypdf`) never OOM.
+- Knowledge Base RAG uses **SQLite WAL + FTS5 BM25** with a 15 MB per-file upload cap—no Qdrant, Chroma, or PyTorch containers required.
+- See [infra/azure-vm/README.md](../infra/azure-vm/README.md) for a complete Terraform + `systemd` reference deployment.
+
+---
+
+## 4. Security & Verification
+
 ```bash
 uv run --python 3.11 autobots doctor
+uv run --python 3.11 pytest -q
 ```
-All configured secrets are written strictly locally to `~/.autobots/.env` with `chmod 0600` permissions.
+All configured secrets are stored locally in `~/.autobots/.env` and OAuth token files with `chmod 0600`.

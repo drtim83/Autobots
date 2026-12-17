@@ -860,7 +860,7 @@ async def test_telegram_short_model_name_and_clean_header(tmp_home: Path) -> Non
     from autobots.ws_hub import WSHub
 
     raw_gguf = (
-        "/Users/drtimothytok/.cache/huggingface/hub/models--HauhauCS--Qwen3.5-2B-Uncensored-"
+        "/Users/demo/.cache/huggingface/hub/models--HauhauCS--Qwen3.5-2B-Uncensored-"
         "HauhauCS-Aggressive/snapshots/2bcf35c1ebf62c837c12c1aa90b578ff4717e831/"
         "Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
     )
@@ -1283,12 +1283,12 @@ async def test_google_workspace_oauth_pkce_and_token_refresh(
             return FakeResp(400, {"error": "bad"})
 
         async def get(self, _url: str, headers=None):
-            return FakeResp(200, {"email": "timothy.tok@gmail.com"})
+            return FakeResp(200, {"email": "alice@example.com"})
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
     st = await gws.exchange_code("code_abc", state)
     assert st["connected"] is True
-    assert st["email"] == "timothy.tok@gmail.com"
+    assert st["email"] == "alice@example.com"
     assert await gws.get_access_token() == "tok_init"
 
     # Force expiry to trigger automatic refresh_token flow
@@ -1319,7 +1319,7 @@ async def test_google_workspace_tools_and_approval_gates(
         encoding="utf-8",
     )
     gws.token_path.write_text(
-        json.dumps({"access_token": "tok", "refresh_token": "ref", "expires_at": 9999999999, "email": "timothy.tok@gmail.com"}),
+        json.dumps({"access_token": "tok", "refresh_token": "ref", "expires_at": 9999999999, "email": "alice@example.com"}),
         encoding="utf-8",
     )
 
@@ -1396,7 +1396,7 @@ async def test_google_workspace_tools_and_approval_gates(
             r = tc.get("/api/google/status")
             assert r.status_code == 200
             assert r.json()["connected"] is True
-            assert r.json()["email"] == "timothy.tok@gmail.com"
+            assert r.json()["email"] == "alice@example.com"
     finally:
         await db.close()
 

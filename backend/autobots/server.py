@@ -893,7 +893,7 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
                 "<p>Download your Desktop OAuth <code>client_secret_*.json</code> from Google Cloud Console into "
                 "<code>~/Downloads</code>, then refresh this page.</p>"
                 "<ol><li>Enable Gmail, Calendar, Drive, Docs, Sheets &amp; Slides APIs in console.cloud.google.com</li>"
-                "<li>Configure OAuth Consent Screen &amp; add <code>timothy.tok@gmail.com</code> as Test user</li>"
+                "<li>Configure OAuth Consent Screen &amp; add <code>your-email@gmail.com</code> as Test user</li>"
                 "<li>Create OAuth Client ID (Desktop app) &rarr; Download JSON to Downloads</li></ol>"
                 "</body></html>"
             )
