@@ -121,3 +121,14 @@ Then pair it in **Memory & Cron** (`0 */2 * * *`):
 2. Choose **Python**, **CLI Wrapper**, or **HTTP/Webhook**, define parameters, and pick `safe` vs. `requires_approval`.
 3. Click **Generate Python Tool Code →**, supply sample JSON args, and click **Dry-Run Test**. Autobots executes it in an isolated temp directory with a 15-second timeout before saving or assigning to bots.
 4. For manually imported `.py` files, Autobots runs Python **AST inspection** flagging sensitive imports (`subprocess`, `os`, `socket`, `httpx`) and `eval`/`exec` calls for review.
+
+---
+
+## Local-LLM Deterministic Swarm Tool Pattern (v1.1.0)
+
+Small local models (`3B–4B`) are most reliable when **deterministic Python tools** own parsing, deduplication, file jails, diffs, and safety enforcement while the LLM handles classification, synthesis, and drafting:
+
+- **Focused tool sets:** Keep specialist bots to 3–5 tools (`local_swarm_tools.py`, `local_kb.py`, `web_browser_agent.py`).
+- **Two-step human approvals:** `curated_tools.py` injects `ctx["request_approval"]` into custom tools—prepare/autofill the action **first**, and prompt Telegram Approve/Deny **only** when ready for an irreversible step (e.g., final form submit).
+- **Zero-LLM-exposure vaults:** Keep portal passwords strictly inside macOS Login Keychain (`job-vault` / `job_portal_vault.py`), performing blind Playwright fills inside the bridge without exposing credentials to any tool response or prompt.
+- **Sidecar isolation:** Run embedding models (`nomic-embed-text-v1.5`) on port `8081` separate from chat models on port `8080` so model switches never interrupt semantic search.

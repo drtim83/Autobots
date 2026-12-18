@@ -27,16 +27,8 @@ Autobots supports two seamless ways to run:
 1. **All-Local on macOS:** Both `uvicorn` and optional `llama-server` run directly on your MacBook (`127.0.0.1:8787`), ideal for 100% offline local-LLM work.
 2. **24/7 Cloud VM + MacBook Relay (Recommended for Always-On Telegram & Cron):**
    - Deploy Autobots on a lightweight Ubuntu 24.04 cloud VM (`systemd` service `autobots`) so Telegram bots and scheduled Cron jobs keep running even when your MacBook lid is closed.
-   - Configure `~/.autobots/relay.json` on your MacBook so `Autobots.app` opens an SSH tunnel (`-L 8787` for the Cockpit UI and `-R 8788` for `NativeMacBridge`):
-     ```json
-     {
-       "enabled": true,
-       "vm_user": "ubuntu",
-       "vm_host": "<YOUR_VM_IP>",
-       "ssh_key": "/Users/<you>/.ssh/id_ed25519",
-       "remote_port": 8788
-     }
-     ```
+   - Configure `~/.autobots/relay.json` on your MacBook so `Autobots.app` opens SSH tunnels (`-L 8787` UI, `-R 8080` chat `llama-server`, `-R 8788` `NativeMacBridge`), while dedicated LaunchAgents tunnel `-R 8789` (Harnessed Browser Bridge + `/mac/health` + jailed `/mac/read_doc`) and `-R 8081` (`Nomic Embed Text v1.5` embedding sidecar).
+   - Both **Local LLM Manager** and **Setup & Prerequisites** display live telemetry for **both** the Azure/Linux Cloud VM and the connected MacBook Relay (`chip`, RAM, disk, battery, `llama-server` RAM, and `Embed :8081` status).
    - The Cockpit sidebar telemetry footer displays live **Telegram**, **llama-server** (`ONLINE` / `STOPPED` / `CLOUD ONLY`), and **Mac Relay** (`ONLINE` / `OFFLINE`) health.
 
 ---
@@ -113,6 +105,9 @@ The right-hand **Knowledge Base** drawer provides lightweight, citation-backed r
   - Mute/unmute individual documents (`Active` / `Muted`) or delete them (automatically deletes chunk rows + files on disk; deleting a workspace or custom bot also cleans up its scoped KB files).
   - Run **Test RAG search** (supports Unicode text as well as punctuation/underscores) directly in the drawer.
   - Click any green `[Source: title, p.X]` badge beneath a Mate's message to inspect the exact retrieved passage.
+- **Semantic Vector Sidecar (`Nomic Embed Text v1.5`, port `8081`) & `kb` Swarm:**
+  - Running `nomic-embed-text-v1.5.Q4_K_M.gguf` as a dedicated `llama-server --embedding` sidecar (~71 MB RAM) enables hybrid **FTS5 + 768-dim cosine similarity** search across both `memories` and `knowledge_base.db` (`local_kb.py`).
+  - Use **`kb index <filename|all>`** (searches local `~/.autobots/documents/`, Mac `~/Downloads`, or Google Drive), **`kb list`**, **`kb delete <filename>`**, or **`kb <question>`** (or `/kb ...` in Telegram) for grounded local `Qwen3-4B` RAG with inline chunk citations.
 
 ---
 
@@ -150,6 +145,21 @@ Use **`/swarm`** when you want **end-to-end delivery** of a complex multi-step p
 5. **Thought-Leadership Content Sprint:**  
    `/swarm Research top 5 enterprise Agentic AI adoption blockers in 2026, synthesize 3 actionable architectural patterns, and draft a 3-post LinkedIn series.`
 
+### On-Demand 100% Local-LLM Swarms (`Qwen3-4B`, \$0 Cloud Calls)
+All deterministic Swarms follow a strict **Python-for-facts + local-4B-for-synthesis** pattern with Telegram 1-tap approvals for irreversible actions:
+
+| Trigger / Slash Command | Coordinator | Purpose |
+| :--- | :--- | :--- |
+| `job hunt` / `/jobhunt` | `@job-hunter` + `@browser-agent` | Gmail dedup, LinkedIn alert triage, harnessed Chrome Easy Apply & External ATS autofill, 2-step Telegram Approve-to-Submit |
+| `briefing` / `morning brief` / `/brief` | `@ratchet` | Gmail + Calendar + Outlook/M365 + job-tracker follow-ups executive briefing |
+| `prep <company>` / `dossier <company>` / `/prep` | `@perceptor` | Prior Gmail threads, tracker history, resume mapping & web news → 1-page interview cheat sheet |
+| `ops check` / `watchdog` / `/ops` | `@ironhide` | Read-only Cloud VM + cron + MacBook `/mac/health` Green/Yellow/Red health report |
+| `watch <https://url> [note]` / `monitor list\|run` / `/watch` | `@browser-agent` | Harnessed Chrome snapshot, screenshot & SHA-256 change diff |
+| `review doc <file>` / `rfp <file>` / `/review` | `@hound` | Jailed PDF/doc chunking & sequential confidential red-flag Go/No-Go synthesis |
+| `kb <index\|list\|delete\|question>` / `/kb` | `@hound` | Hybrid FTS5 + `Nomic Embed Text v1.5` semantic Knowledge Base & grounded RAG |
+
+> **Harnessed Browser Bridge (`127.0.0.1:8789`) & Mac-Local Keychain Vault:** Automated Chrome runs behind a domain allowlist, emergency kill switch, `.pdf`-only upload jail, action rate limit, and daily submit cap. Store optional external ATS logins (Workday, SuccessFactors, etc.) exclusively in macOS Login Keychain via `~/.autobots/bin/job-vault add <domain>` — zero passwords are ever visible to any LLM.
+
 ---
 
 ## 8. Proactive Cron Schedules & Heartbeats (`NO_ALERT` Pattern)
@@ -178,6 +188,7 @@ Open **Memory & Cron** to create 5-field cron schedules (`minute hour day month 
 | `/think <on\|off\|status>` | Toggle Gemini reasoning/thinking mode |
 | `/swarm <goal>` | Start a Coordinator + Worker Swarm mission |
 | `/swarm_status [id]` · `/swarm_stop <id>` | Inspect or halt Swarm runs |
+| `/jobhunt` · `/brief` · `/prep <co>` · `/ops` · `/watch` · `/review` · `/kb` | Launch deterministic 100% local-LLM Swarms |
 | `/delegate <bot_id> <task>` | Delegate one task to a specific Mate |
 | `/google` · `/outlook` · `/gmail` | Inspect Google Workspace / Microsoft Graph connection status |
 | `/screenshot` | Take a Mac screenshot via NativeMacBridge and send to Telegram |
@@ -189,8 +200,10 @@ Open **Memory & Cron** to create 5-field cron schedules (`minute hour day month 
 - **Photos & PDFs:** Send screenshots or PDF contracts directly with a caption like `@hound extract payment terms and key risks`.
 - **Multi-Mate Teams:** `@perceptor @wheeljack review this API design` executes both Mates in sequence with shared context.
 
-### Approval Safety Gate
-Mutating or privileged actions (`shell_exec`, outside-sandbox `file_write`, `gws_gmail` / `ms_mail` send, `gws_calendar` / `ms_calendar` create event, `mac_type_in_app`, or `requires_approval` custom tools) pause until you click **Approve / Deny** in Telegram, the Desktop Cockpit banner, or reply `approve` / `deny` in Telegram.
+### Approval & Routing Safety Gates
+- **No Silent `@mention` Fallback:** Typo handles (e.g., `@wreackgar`) return an error with close suggestions instead of routing silently to `@optimus`.
+- **Hardened MacOps:** `mac_type_in_app` blocks terminal/shell/Finder apps and requires explicit confirmation; destructive shell patterns are blocked in `curated_tools.py`.
+- Mutating or privileged actions (`shell_exec`, outside-sandbox `file_write`, `gws_gmail` / `ms_mail` send, `gws_calendar` / `ms_calendar` create event, `mac_type_in_app`, final browser application submits, or `requires_approval` custom tools) pause until you click **Approve / Deny** in Telegram, the Desktop Cockpit banner, or reply `approve` / `deny` in Telegram.
 
 ---
 

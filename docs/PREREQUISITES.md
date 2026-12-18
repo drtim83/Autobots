@@ -27,11 +27,12 @@ Autobots includes a built-in **Setup & Prerequisites** page (`autobots doctor` i
 ## 2. Apple Silicon RAM & Local Model Sizing (8 GB vs. 16 GB+)
 
 ### 8 GB Unified Memory (M1 / M2 / M3)
-- **Target GGUF size:** **1.1 GB – 2.5 GB** (`Q4_K_M`, 1.5B–3B parameters)
-- **Recommended Models (Setup Wizard catalog):**
-  - `Qwen 2.5 3B Instruct (Q4_K_M)` (~2.0 GB) — strong balance of speed & tool use
-  - `Qwen 2.5 1.5B Instruct (Q4_K_M)` (~1.1 GB) — ultra-fast \$0 heartbeats
-  - `Nomic Embed Text v1.5 (Q4_K_M)` (~84 MB) — optional local semantic memory vectors
+- **Target GGUF size:** **1.1 GB – 2.5 GB** (`Q4_K_M`, 1.5B–4B parameters)
+- **Recommended Models (Setup Wizard & Local LLM Manager):**
+  - `Qwen3-4B-Instruct-2507-Q4_K_M` (~2.33 GB) — crisp tool-calling & synthesis for local Swarms (`~1.05 GB` RSS active)
+  - `Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M` (~1.18 GB) — fast lightweight fallback / low-RAM model
+  - `Qwen 2.5 3B Instruct (Q4_K_M)` (~2.0 GB) — balanced alternative
+  - `Nomic Embed Text v1.5 (Q4_K_M)` (~80 MB disk, **~71 MB RAM** sidecar on port `8081`) — powers hybrid semantic memory & local `kb` Knowledge Base without interfering with chat model switching on port `8080`
 - **Built-in 8 GB Safeguards:**
   - `LLMRouter` enforces `asyncio.Semaphore(1)` around local `llama-server` calls so parallel `/swarm` workers never trigger unified-memory swap storms.
   - Native Swift `Autobots.app` consumes ~50 MB RAM instead of heavy Electron wrappers.
@@ -46,7 +47,8 @@ Autobots includes a built-in **Setup & Prerequisites** page (`autobots doctor` i
 Autobots runs cleanly on an entry-level **1 GiB RAM / 2 vCPU Ubuntu 24.04 VM** when paired with cloud Gemini inference (`llama-server` not needed on the VM):
 
 - Add **2 GiB swap** (`/swapfile`) on 1 GiB instances so `uv pip install` and PDF parsing (`pypdf`) never OOM.
-- Knowledge Base RAG uses **SQLite WAL + FTS5 BM25** with a 15 MB per-file upload cap—no Qdrant, Chroma, or PyTorch containers required.
+- Knowledge Base RAG uses **SQLite WAL + FTS5 BM25** (with optional 768-dim **Nomic Embed Text v1.5** vectors served from the MacBook sidecar over SSH `-R 8081`) with a 15 MB per-file upload cap—no Qdrant, Chroma, or PyTorch containers required.
+- **Dual-Host Telemetry:** Both **Setup & Prerequisites** and **Local LLM Manager** automatically display side-by-side Cloud VM and MacBook Relay stats (merging Mac chat models ahead of VM embedding models in the selector).
 - See [infra/azure-vm/README.md](../infra/azure-vm/README.md) for a complete Terraform + `systemd` reference deployment.
 
 ---

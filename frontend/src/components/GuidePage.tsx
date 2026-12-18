@@ -25,12 +25,12 @@ export function GuidePage() {
       <div className="rounded-xl bg-gradient-to-r from-indigo-950/70 to-slate-900 border border-indigo-500/30 p-5 flex items-start gap-4">
         <Award className="w-8 h-8 text-indigo-400 shrink-0 mt-0.5" />
         <div>
-          <h1 className="text-xl font-bold text-white">Autobots v1.0.0 — Documentation &amp; Credits</h1>
+          <h1 className="text-xl font-bold text-white">Autobots v1.1.0 — Documentation &amp; Credits</h1>
           <p className="text-sm text-indigo-200 mt-1">
             Designed, Architected, and Created by <strong>Dr. Timothy Tok</strong> (<span className="font-mono">@drtim83</span>)
           </p>
           <p className="text-xs text-slate-400 mt-1">
-            Merging OpenClaw's Markdown workspace &amp; proactive heartbeat ergonomics with Hermes's SQLite FTS5 memory, self-improving skills, MCP bridge, and dual-brain local llama.cpp + Gemini routing.
+            Dual-brain local llama.cpp (Qwen3-4B) + Nomic Embed v1.5 semantic RAG, 6 on-demand 100%-local Swarms, harnessed Mac Chrome bridge + Keychain vault, dual VM/Mac telemetry, and hardened human-in-the-loop safety gates.
           </p>
         </div>
       </div>

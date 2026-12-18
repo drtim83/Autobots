@@ -517,8 +517,28 @@ class LLMRouter:
             tool_calls=calls,
         )
 
-    async def embed(self, text: str) -> list[float] | None:
-        """Compute local embedding via llama-server if available; returns None otherwise."""
+    async def embed(self, text: str, task: str = "document") -> list[float] | None:
+        """Compute local Nomic v1.5 embedding via dedicated sidecar (port 8081), else chat llama-server."""
+        raw = (text or "").strip()[:6000]
+        if not raw:
+            return None
+        prefix = "search_query: " if str(task or "").lower() == "query" else "search_document: "
+        if not raw.startswith(("search_query:", "search_document:")):
+            raw = prefix + raw
+
+        sidecar_url = os.environ.get("AUTOBOTS_EMBED_URL", "http://127.0.0.1:8081/v1/embeddings").strip()
+        try:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                resp = await client.post(sidecar_url, json={"input": raw, "model": "nomic-embed-text-v1.5"})
+                if resp.status_code == 200:
+                    data = resp.json()
+                    vec = data["data"][0]["embedding"]
+                    if vec:
+                        return [float(x) for x in vec]
+        except Exception:
+            pass
+
+        # Fallback to chat llama-server only if dedicated sidecar unavailable
         if not await self.llama_mgr.is_healthy():
             return None
         cfg = self.cfg_mgr.config
@@ -526,7 +546,7 @@ class LLMRouter:
         try:
             async with self._local_semaphore:
                 async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
-                    resp = await client.post(url, json={"input": text, "model": "embed"})
+                    resp = await client.post(url, json={"input": raw, "model": "embed"})
                     if resp.status_code != 200:
                         return None
                     data = resp.json()

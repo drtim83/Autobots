@@ -50,6 +50,22 @@ export interface DownloadState {
   error: string;
 }
 
+export interface MacRelayStats {
+  online: boolean;
+  chip?: string;
+  ram_total_gb?: number;
+  ram_available_gb?: number;
+  ram_used_pct?: number;
+  disk_summary?: string;
+  battery_short?: string;
+  llama_healthy?: boolean;
+  llama_model?: string;
+  llama_ram_mb?: number;
+  embed_healthy?: boolean;
+  embed_model?: string;
+  embed_ram_mb?: number;
+}
+
 export interface PrereqReport {
   system: {
     os: string;
@@ -57,6 +73,7 @@ export interface PrereqReport {
     ram_total_gb: number;
     ram_available_gb: number;
     recommendation: string;
+    mac?: MacRelayStats;
   };
   checks: PrereqCheck[];
   ready_for_chat: boolean;
@@ -93,6 +110,7 @@ export interface LlamaStatus {
   system_ram_total_gb: number;
   system_ram_used_pct: number;
   system_ram_available_gb: number;
+  mac?: MacRelayStats;
 }
 
 export interface ToolItem {

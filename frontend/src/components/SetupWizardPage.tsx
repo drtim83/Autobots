@@ -144,8 +144,13 @@ export function SetupWizardPage({ downloads, onRefreshGlobal }: Props) {
             <Cpu className="w-5 h-5 text-indigo-400 shrink-0 mt-0.5" />
             <div className="text-sm">
               <div className="font-semibold text-indigo-200">
-                {report.system.chip} · {report.system.ram_total_gb} GB Total RAM ({report.system.ram_available_gb} GB free)
+                Azure Cloud VM: {report.system.chip} · {report.system.ram_total_gb} GB RAM ({report.system.ram_available_gb} GB free)
               </div>
+              {report.system.mac?.online && (
+                <div className="font-semibold text-emerald-300 mt-0.5">
+                  MacBook Relay ({report.system.mac.chip}): {report.system.mac.ram_total_gb} GB RAM ({report.system.mac.ram_available_gb} GB free) · Disk {report.system.mac.disk_summary} · Embed :8081 {report.system.mac.embed_healthy ? 'ONLINE' : 'OFFLINE'}
+                </div>
+              )}
               <p className="text-indigo-300/90 mt-0.5">{report.system.recommendation}</p>
             </div>
           </div>

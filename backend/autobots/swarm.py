@@ -5,13 +5,118 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .agent_loop import AgentRunner
 from .bot_registry import BotRegistry
 from .db import Database, new_id, utc_now
+from .library.curated_tools import ToolExecutionContext
 from .llm_router import LLMRouter
 from .ws_hub import WSHub
+
+
+JOB_HUNT_TRIGGER_PHRASES = {
+    "job hunt",
+    "run job hunt",
+    "apply linkedin",
+    "apply external",
+    "external job hunt",
+    "3rd party apply",
+    "/jobhunt",
+}
+
+
+def is_job_hunt_trigger(text: str) -> bool:
+    """Return True when a user message is a 1-trigger-word/phrase launch for the Job Hunt Swarm."""
+    cleaned = re.sub(r"^\s*@[a-zA-Z0-9_-]+\s+", "", (text or "").strip()).strip().lower()
+    cleaned = re.sub(r"[.!?,]+$", "", cleaned).strip()
+    return cleaned in JOB_HUNT_TRIGGER_PHRASES
+
+
+LOCAL_SWARM_META: dict[str, dict[str, str]] = {
+    "briefing": {
+        "bot": "ratchet",
+        "title": "Executive Morning Briefing Swarm",
+        "emoji": "☀️",
+    },
+    "prep": {
+        "bot": "perceptor",
+        "title": "Interview & Company Dossier Swarm",
+        "emoji": "🔎",
+    },
+    "ops": {
+        "bot": "ironhide",
+        "title": "Safe Mac & Cloud Ops Watchdog Swarm",
+        "emoji": "🛡️",
+    },
+    "watch": {
+        "bot": "browser-agent",
+        "title": "Harnessed Browser Monitor Swarm",
+        "emoji": "🌐",
+    },
+    "review": {
+        "bot": "hound",
+        "title": "Document / RFP Reviewer Swarm",
+        "emoji": "📄",
+    },
+    "kb": {
+        "bot": "hound",
+        "title": "Local Knowledge Base Swarm",
+        "emoji": "📚",
+    },
+}
+
+
+def match_local_swarm_trigger(text: str) -> tuple[str, str] | None:
+    """Return (kind, arg) for 1-trigger local-LLM Swarm launches, else None."""
+    raw = re.sub(r"^\s*@[a-zA-Z0-9_-]+\s+", "", (text or "").strip()).strip()
+    raw = re.sub(r"[.!?,]+$", "", raw).strip()
+    if not raw:
+        return None
+    low = raw.lower()
+
+    if low in ("briefing", "morning brief", "morning briefing", "/brief"):
+        return ("briefing", "")
+
+    if low in ("ops check", "health check", "watchdog", "/ops"):
+        return ("ops", "")
+
+    for prefix in ("prep ", "dossier ", "/prep "):
+        if low.startswith(prefix):
+            arg = raw[len(prefix):].strip()
+            if arg:
+                return ("prep", arg)
+
+    for prefix in ("watch ", "/watch "):
+        if low.startswith(prefix):
+            arg = raw[len(prefix):].strip()
+            if arg:
+                return ("watch", arg)
+
+    if low in ("monitor list", "/watch list"):
+        return ("watch", "list")
+    if low in ("monitor run", "/watch run"):
+        return ("watch", "run")
+    for prefix in ("monitor add ", "monitor remove "):
+        if low.startswith(prefix):
+            return ("watch", raw[len("monitor "):].strip())
+
+    for prefix in ("review doc ", "review pdf ", "rfp ", "/review "):
+        if low.startswith(prefix):
+            arg = raw[len(prefix):].strip()
+            if arg:
+                return ("review", arg)
+
+    if low in ("kb list", "/kb list", "kb"):
+        return ("kb", "list")
+    for prefix in ("kb ", "/kb "):
+        if low.startswith(prefix):
+            arg = raw[len(prefix):].strip()
+            if arg:
+                return ("kb", arg)
+
+    return None
 
 
 class SwarmOrchestrator:
@@ -333,6 +438,633 @@ Goal: {goal}"""
                 (f"Swarm failed: {exc}", utc_now(), run_id),
             )
             await self._post_board(run_id, "system", "error", f"Swarm failed: {exc}")
+            await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "failed"})
+            if self._completion_cb is not None:
+                full_run = await self.get_run(run_id)
+                if full_run:
+                    await self._completion_cb(full_run)
+        finally:
+            self._active_tasks.pop(run_id, None)
+
+    async def start_job_hunt_swarm(
+        self,
+        goal: str = "job hunt",
+        source_channel: str = "web",
+        source_chat_id: str = "",
+        max_jobs: int = 5,
+    ) -> dict[str, Any]:
+        """Launch the deterministic 3-stage 100% local-LLM Job Hunt Swarm (@job-hunter + @browser-agent)."""
+        run_id = new_id("swarm")
+        now = utc_now()
+        clean_goal = (goal or "job hunt").strip()
+        await self.db.execute(
+            """
+            INSERT INTO swarm_runs (id, goal, coordinator_bot_id, status, max_steps, max_workers, final_summary, source_channel, source_chat_id, created_at, completed_at)
+            VALUES (?, ?, 'job-hunter', 'running', 3, 2, '', ?, ?, ?, '')
+            """,
+            (run_id, clean_goal, source_channel, source_chat_id, now),
+        )
+        await self._post_board(
+            run_id,
+            "system",
+            "launch",
+            (
+                f"🎯 Job Hunt Swarm launched via {source_channel} (100% local LLM).\n"
+                "Stage 1: @job-hunter — Gmail dedup & LinkedIn alert triage\n"
+                "Stage 2: @browser-agent — Live Chrome Easy Apply & External ATS\n"
+                "Stage 3: @job-hunter — Consolidated summary & 1-tap links"
+            ),
+        )
+        await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "running"})
+
+        task = asyncio.create_task(
+            self._execute_job_hunt_swarm(run_id, clean_goal, max(1, min(int(max_jobs or 5), 5)))
+        )
+        self._active_tasks[run_id] = task
+        run_obj = await self.get_run(run_id)
+        if self._start_cb is not None and run_obj:
+            await self._start_cb(run_obj)
+        return run_obj  # type: ignore[return-value]
+
+    async def _create_stage_task(self, run_id: str, worker_bot_id: str, role: str, instruction: str) -> str:
+        tid = new_id("stask")
+        await self.db.execute(
+            """
+            INSERT INTO swarm_tasks (id, run_id, worker_bot_id, role, instruction, status, result, model_used, created_at, completed_at)
+            VALUES (?, ?, ?, ?, ?, 'running', '', 'local', ?, '')
+            """,
+            (tid, run_id, worker_bot_id, role, instruction, utc_now()),
+        )
+        await self.ws_hub.broadcast("swarm_task_updated", {"run_id": run_id, "task_id": tid, "status": "running"})
+        return tid
+
+    async def _finish_stage_task(self, run_id: str, task_id: str, bot_id: str, role: str, status: str, result: str, model_used: str = "local") -> None:
+        await self.db.execute(
+            "UPDATE swarm_tasks SET status = ?, result = ?, model_used = ?, completed_at = ? WHERE id = ?",
+            (status, result, model_used, utc_now(), task_id),
+        )
+        await self._post_board(run_id, bot_id, "result" if status == "completed" else "error", f"**{role}** ({model_used}):\n{result}")
+        await self.ws_hub.broadcast("swarm_task_updated", {"run_id": run_id, "task_id": task_id, "status": status})
+
+    async def _execute_job_hunt_swarm(self, run_id: str, goal: str, max_jobs: int) -> None:
+        try:
+            jh_bot = self.bots.get_bot("job-hunter") or {"sandbox_dir": str(self.runner.cfg_mgr.home / "bots" / "job-hunter" / "workspace")}
+            ba_bot = self.bots.get_bot("browser-agent") or {"sandbox_dir": str(self.runner.cfg_mgr.home / "bots" / "browser-agent" / "workspace")}
+
+            # Stage 1: @job-hunter — Gmail deep dedup & LinkedIn alert triage
+            t1_id = await self._create_stage_task(
+                run_id,
+                "job-hunter",
+                "Stage 1: Scout & Gmail Deduplicator",
+                "Scan Gmail confirmations/rejections, harvest LinkedIn alerts, filter strictly to Track 1 & Track 2 Senior Management+ roles.",
+            )
+            jh_ctx = ToolExecutionContext(
+                bot_id="job-hunter",
+                session_id=f"{run_id}:stage1",
+                sandbox_dir=Path(jh_bot["sandbox_dir"]),
+                swarm_run_id=run_id,
+            )
+            s1_stat, s1_out = await self.runner.tools.execute(
+                "job_hunt_routine",
+                {"action": "scan_and_triage", "days": 7, "max_alerts": 20},
+                jh_ctx,
+            )
+            await self._finish_stage_task(
+                run_id,
+                t1_id,
+                "job-hunter",
+                "Stage 1: Scout & Gmail Deduplicator",
+                "completed" if s1_stat == "ok" else "failed",
+                s1_out,
+                "deterministic+local",
+            )
+
+            # Extract shortlisted LinkedIn job URLs
+            urls: list[str] = []
+            for m in re.findall(r"https://www\.linkedin\.com/jobs/view/\d+/?", s1_out):
+                if m not in urls:
+                    urls.append(m)
+                if len(urls) >= max_jobs:
+                    break
+
+            # Stage 2: @browser-agent — Live Chrome Applier
+            t2_id = await self._create_stage_task(
+                run_id,
+                "browser-agent",
+                "Stage 2: Live Chrome Applier",
+                f"Open up to {len(urls)} shortlisted role(s) in harnessed Chrome for Easy Apply / External ATS autofill.",
+            )
+            ba_ctx = ToolExecutionContext(
+                bot_id="browser-agent",
+                session_id=f"{run_id}:stage2",
+                sandbox_dir=Path(ba_bot["sandbox_dir"]),
+                swarm_run_id=run_id,
+            )
+            stage2_lines: list[str] = []
+            paused_for_login = False
+            if not urls:
+                stage2_lines.append("No new qualifying job URLs found to open in Chrome.")
+            else:
+                for idx, u in enumerate(urls, 1):
+                    # Two-step submit flow inside web_browser_agent: autofill first,
+                    # and trigger Telegram/UI approval ONLY when status == "ready_to_submit".
+                    b_stat, b_out = await self.runner.tools.execute(
+                        "web_browser_agent",
+                        {"action": "apply_job_url", "url": u, "auto_submit": True},
+                        ba_ctx,
+                    )
+                    stage2_lines.append(f"### Role {idx}: {u}\n{b_out}")
+                    low_out = (b_out or "").lower()
+                    # Auto-log confirmed submissions to applied_jobs.json
+                    if "✅ application submitted." in low_out:
+                        comp_m = re.search(r"^Company:\s*(.+)$", b_out or "", re.MULTILINE)
+                        role_m = re.search(r"^Role:\s*(.+)$", b_out or "", re.MULTILINE)
+                        ext_m = re.search(r"^External URL:\s*(\S+)", b_out or "", re.MULTILINE)
+                        comp_val = (comp_m.group(1).strip() if comp_m else "")
+                        role_val = (role_m.group(1).strip() if role_m else "")
+                        if comp_val and role_val:
+                            await self.runner.tools.execute(
+                                "job_hunt_routine",
+                                {
+                                    "action": "log_application",
+                                    "company": comp_val,
+                                    "role": role_val,
+                                    "url": (ext_m.group(1).strip() if ext_m else u),
+                                    "status": "Submitted",
+                                    "notes": f"Submitted via Job Hunt Swarm ({run_id})",
+                                },
+                                jh_ctx,
+                            )
+                    # Only abort Stage 2 early on a LinkedIn-wide authwall/login gate,
+                    # NOT on individual external portal login walls.
+                    if any(
+                        tok in low_out
+                        for tok in (
+                            "linkedin.com/authwall",
+                            "linkedin.com/login",
+                            "linkedin.com/checkpoint",
+                        )
+                    ):
+                        paused_for_login = True
+                        stage2_lines.append("Paused Stage 2 immediately because LinkedIn itself requires login. Sign in once in the visible Chrome window.")
+                        break
+                if not paused_for_login:
+                    await self.runner.tools.execute("web_browser_agent", {"action": "close"}, ba_ctx)
+                    stage2_lines.append("Chrome closed cleanly to free 8 GB M2 RAM.")
+                else:
+                    stage2_lines.append("Chrome left open (auto-closes after 10 min idle) so you can sign in right now.")
+
+            s2_text = "\n\n".join(stage2_lines)
+            await self._finish_stage_task(
+                run_id,
+                t2_id,
+                "browser-agent",
+                "Stage 2: Live Chrome Applier",
+                "completed",
+                s2_text,
+                "browser_bridge+harness",
+            )
+
+            # Stage 3: @job-hunter — 100% Local Qwen3-4B Final Synthesis
+            t3_id = await self._create_stage_task(
+                run_id,
+                "job-hunter",
+                "Stage 3: Swarm Synthesis",
+                "Synthesize Stage 1 triage and Stage 2 browser status into one concise executive Markdown table.",
+            )
+            synth_prompt = (
+                f"Produce ONE concise, mobile-friendly Markdown executive summary for the user.\n"
+                f"Trigger: {goal}\n"
+                "Include:\n"
+                "- Gmail dedup & filter counts from Stage 1\n"
+                "- Exact per-role Stage 2 status copied faithfully from Stage 2 Output (e.g., submitted, ready_to_submit, needs_required_fields, external_login_required, external_opened, closed, already_applied, excluded_employer, extracted_only)\n"
+                "- NEVER write 'Login/CAPTCHA encountered' unless Stage 2 Output literally contains 'HUMAN_ACTION_REQUIRED'\n"
+                "- Markdown table of shortlisted roles with exact Company, Role, Status, and exact LinkedIn / External URLs copied verbatim\n"
+                "- The exact Google Drive Resume PDF link from Stage 1\n"
+                "Do NOT invent any roles, companies, statuses, or URLs.\n\n"
+                f"## Stage 1 Output\n{s1_out[:4000]}\n\n"
+                f"## Stage 2 Output\n{s2_text[:3500]}"
+            )
+            try:
+                llm_resp = await self.router.chat(
+                    messages=[
+                        {"role": "system", "content": "You are Job Hunter Swarm Coordinator. Summarize strictly from the provided outputs with zero tool calls and zero invention."},
+                        {"role": "user", "content": synth_prompt},
+                    ],
+                    tools=[],
+                    policy="local",
+                    gemini_tier="flash",
+                )
+                summary = (llm_resp.text or "").strip() or f"{s1_out}\n\n{s2_text}"
+                model_used = llm_resp.model_used or "local"
+            except Exception as exc:
+                summary = f"{s1_out}\n\n---\n\n{s2_text}\n\n*(Local synthesis fallback: {exc})*"
+                model_used = "local-fallback"
+
+            await self._finish_stage_task(
+                run_id,
+                t3_id,
+                "job-hunter",
+                "Stage 3: Swarm Synthesis",
+                "completed",
+                summary,
+                model_used,
+            )
+            await self.db.execute(
+                "UPDATE swarm_runs SET status = 'completed', final_summary = ?, completed_at = ? WHERE id = ?",
+                (summary, utc_now(), run_id),
+            )
+            await self._post_board(run_id, "job-hunter", "synthesis", summary)
+            await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "completed"})
+            if self._completion_cb is not None:
+                full_run = await self.get_run(run_id)
+                if full_run:
+                    await self._completion_cb(full_run)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self.db.execute(
+                "UPDATE swarm_runs SET status = 'failed', final_summary = ?, completed_at = ? WHERE id = ?",
+                (f"Job Hunt Swarm failed: {exc}", utc_now(), run_id),
+            )
+            await self._post_board(run_id, "system", "error", f"Job Hunt Swarm failed: {exc}")
+            await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "failed"})
+            if self._completion_cb is not None:
+                full_run = await self.get_run(run_id)
+                if full_run:
+                    await self._completion_cb(full_run)
+        finally:
+            self._active_tasks.pop(run_id, None)
+
+    async def start_local_swarm(
+        self,
+        kind: str,
+        arg: str = "",
+        source_channel: str = "web",
+        source_chat_id: str = "",
+    ) -> dict[str, Any]:
+        """Launch one of the 100% local-LLM (Qwen3-4B) automation Swarms."""
+        clean_kind = (kind or "").strip().lower()
+        if clean_kind not in LOCAL_SWARM_META:
+            raise ValueError(f"Unknown local swarm kind '{kind}'.")
+        meta = LOCAL_SWARM_META[clean_kind]
+        clean_arg = (arg or "").strip()
+        goal = f"{clean_kind}: {clean_arg}".strip(": ")
+        run_id = new_id("swarm")
+        now = utc_now()
+        coord_bot = meta["bot"]
+        await self.db.execute(
+            """
+            INSERT INTO swarm_runs (id, goal, coordinator_bot_id, status, max_steps, max_workers, final_summary, source_channel, source_chat_id, created_at, completed_at)
+            VALUES (?, ?, ?, 'running', 3, 2, '', ?, ?, ?, '')
+            """,
+            (run_id, goal, coord_bot, source_channel, source_chat_id, now),
+        )
+        await self._post_board(
+            run_id,
+            "system",
+            "launch",
+            f"{meta['emoji']} **{meta['title']}** launched via {source_channel} (100% local Qwen3-4B).\nTrigger: `{goal}`",
+        )
+        await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "running"})
+
+        task = asyncio.create_task(self._execute_local_swarm(run_id, clean_kind, clean_arg))
+        self._active_tasks[run_id] = task
+        run_obj = await self.get_run(run_id)
+        if self._start_cb is not None and run_obj:
+            await self._start_cb(run_obj)
+        return run_obj  # type: ignore[return-value]
+
+    async def _local_llm_synth(self, system_prompt: str, user_prompt: str) -> tuple[str, str]:
+        try:
+            resp = await self.router.chat(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                tools=[],
+                policy="local",
+                gemini_tier="flash",
+            )
+            return (resp.text or "").strip(), (resp.model_used or "local")
+        except Exception as exc:
+            return f"*(Local LLM synthesis fallback: {exc})*", "local-fallback"
+
+    async def _execute_local_swarm(self, run_id: str, kind: str, arg: str) -> None:
+        meta = LOCAL_SWARM_META[kind]
+        coord_bot = meta["bot"]
+        bot_row = self.bots.get_bot(coord_bot) or {
+            "sandbox_dir": str(self.runner.cfg_mgr.home / "bots" / coord_bot / "workspace")
+        }
+        ctx = ToolExecutionContext(
+            bot_id=coord_bot,
+            session_id=f"{run_id}:stage1",
+            sandbox_dir=Path(bot_row["sandbox_dir"]),
+            swarm_run_id=run_id,
+        )
+        try:
+            summary = ""
+            model_used = "local"
+
+            if kind == "briefing":
+                t1 = await self._create_stage_task(
+                    run_id, coord_bot, "Stage 1: Inbox, Calendar & Tracker Collector", "Collect Gmail, Calendar, Outlook/M365, and job tracker follow-ups."
+                )
+                _, raw = await self.runner.tools.execute(
+                    "local_swarm_tools", {"action": "morning_briefing"}, ctx
+                )
+                await self._finish_stage_task(run_id, t1, coord_bot, "Stage 1: Inbox, Calendar & Tracker Collector", "completed", raw, "deterministic")
+
+                t2 = await self._create_stage_task(
+                    run_id, coord_bot, "Stage 2: Executive Morning Briefing Synthesis", "Triage emails, schedule, and follow-ups on local Qwen3-4B."
+                )
+                summary, model_used = await self._local_llm_synth(
+                    "You are the user's Executive Chief of Staff. Summarize strictly from the provided data with zero invention and zero tool calls.",
+                    "Produce a crisp, mobile-friendly **Executive Morning Briefing** Markdown report with sections:\n"
+                    "1. **Action Required Today**\n2. **Recruiter / Interview Signals**\n3. **Calendar (Next 48h)**\n4. **Application Follow-Ups**\n5. **Suggested Short Replies** (max 3 concise drafts)\n"
+                    "Mark unavailable sources honestly.\n\n"
+                    + raw[:7000],
+                )
+                if not summary:
+                    summary = raw
+                await self._finish_stage_task(run_id, t2, coord_bot, "Stage 2: Executive Morning Briefing Synthesis", "completed", summary, model_used)
+
+            elif kind == "prep":
+                company = arg.strip()
+                t1 = await self._create_stage_task(
+                    run_id, coord_bot, f"Stage 1: Company & Resume Dossier ({company})", "Check Gmail threads, application tracker, resume, and web search."
+                )
+                _, dossier_raw = await self.runner.tools.execute(
+                    "local_swarm_tools", {"action": "company_dossier", "company": company}, ctx
+                )
+                _, ws1 = await self.runner.tools.execute(
+                    "web_search", {"query": f"{company} Malaysia AI data cloud strategy leadership", "max_results": 5}, ctx
+                )
+                _, ws2 = await self.runner.tools.execute(
+                    "web_search", {"query": f"{company} latest news 2026", "max_results": 5}, ctx
+                )
+                combined = f"{dossier_raw}\n\n## Web Search: Strategy & Leadership\n{ws1[:1800]}\n\n## Web Search: Latest News\n{ws2[:1800]}"
+                await self._finish_stage_task(run_id, t1, coord_bot, f"Stage 1: Company & Resume Dossier ({company})", "completed", combined, "deterministic+web")
+
+                t2 = await self._create_stage_task(
+                    run_id, coord_bot, "Stage 2: Interview Cheat Sheet Synthesis", "Build 1-page dossier and 5 executive panel questions on local Qwen3-4B."
+                )
+                summary, model_used = await self._local_llm_synth(
+                    "You are an executive interview prep strategist. Use only facts present in the provided dossier and web results; never invent numbers or names.",
+                    f"Build a 1-page **Executive Interview Cheat Sheet for {company}** tailored to the candidate's resume:\n"
+                    "1. **Company Snapshot & Strategic Priorities**\n2. **Prior Gmail / Application Context**\n3. **Alignment to Resume & Wins**\n4. **5 Sharp Executive Questions for the Panel**\n\n"
+                    + combined[:7500],
+                )
+                if not summary:
+                    summary = combined
+                await self._finish_stage_task(run_id, t2, coord_bot, "Stage 2: Interview Cheat Sheet Synthesis", "completed", summary, model_used)
+
+            elif kind == "ops":
+                t1 = await self._create_stage_task(
+                    run_id, coord_bot, "Stage 1: Read-Only VM & Mac Diagnostics", "Collect disk, memory, service, cron_jobs, OCI log, and Mac /mac/health status."
+                )
+                _, raw = await self.runner.tools.execute(
+                    "local_swarm_tools", {"action": "ops_watchdog"}, ctx
+                )
+                await self._finish_stage_task(run_id, t1, coord_bot, "Stage 1: Read-Only VM & Mac Diagnostics", "completed", raw, "deterministic+readonly")
+
+                t2 = await self._create_stage_task(
+                    run_id, coord_bot, "Stage 2: Green/Yellow/Red Health Assessment", "Analyze read-only diagnostics on local Qwen3-4B."
+                )
+                summary, model_used = await self._local_llm_synth(
+                    "You are a conservative read-only Ops Watchdog. Report exact diagnostics accurately; recommend zero destructive commands.",
+                    "Produce a concise **Green / Yellow / Red System Health Report** covering:\n"
+                    "- **Azure VM & autobots.service** (disk, RAM, service status)\n"
+                    "- **Cron Jobs** (flag any errors such as 402/quota cleanly)\n"
+                    "- **MacBook Bridge & Local LLM** (llama-server, browser harness, disk, memory, battery, LaunchAgents)\n"
+                    "- **Recommended Non-Destructive Next Steps** (max 3 bullets)\n\n"
+                    + raw[:7000],
+                )
+                if not summary:
+                    summary = raw
+                await self._finish_stage_task(run_id, t2, coord_bot, "Stage 2: Green/Yellow/Red Health Assessment", "completed", summary, model_used)
+
+            elif kind == "watch":
+                warg = arg.strip()
+                wlow = warg.lower()
+                if wlow == "list":
+                    t1 = await self._create_stage_task(run_id, coord_bot, "Browser Monitor Watchlist", "List saved URLs.")
+                    _, summary = await self.runner.tools.execute(
+                        "local_swarm_tools", {"action": "browser_monitor", "subaction": "list"}, ctx
+                    )
+                    model_used = "deterministic"
+                    await self._finish_stage_task(run_id, t1, coord_bot, "Browser Monitor Watchlist", "completed", summary, model_used)
+                elif wlow.startswith("add "):
+                    rest = warg[4:].strip().split(None, 2)
+                    t1 = await self._create_stage_task(run_id, coord_bot, "Add Browser Monitor", rest[0] if rest else "")
+                    if len(rest) >= 2 and rest[1].startswith("https://"):
+                        m_name, m_url, m_note = rest[0], rest[1], (rest[2] if len(rest) > 2 else "")
+                    elif len(rest) >= 1 and rest[0].startswith("https://"):
+                        m_name, m_url, m_note = "", rest[0], (" ".join(rest[1:]) if len(rest) > 1 else "")
+                    else:
+                        m_name, m_url, m_note = "", "", ""
+                    if not m_url:
+                        summary = "Usage: `monitor add <name> <https://url> [note]`"
+                    else:
+                        _, summary = await self.runner.tools.execute(
+                            "local_swarm_tools",
+                            {"action": "browser_monitor", "subaction": "add", "name": m_name, "url": m_url, "note": m_note},
+                            ctx,
+                        )
+                    model_used = "deterministic"
+                    await self._finish_stage_task(run_id, t1, coord_bot, "Add Browser Monitor", "completed", summary, model_used)
+                elif wlow.startswith("remove "):
+                    m_name = warg[7:].strip()
+                    t1 = await self._create_stage_task(run_id, coord_bot, "Remove Browser Monitor", m_name)
+                    _, summary = await self.runner.tools.execute(
+                        "local_swarm_tools", {"action": "browser_monitor", "subaction": "remove", "name": m_name}, ctx
+                    )
+                    model_used = "deterministic"
+                    await self._finish_stage_task(run_id, t1, coord_bot, "Remove Browser Monitor", "completed", summary, model_used)
+                else:
+                    # Live harnessed browser check: either `run` (watchlist) or ad-hoc `https://... [note]`
+                    targets: list[dict[str, str]] = []
+                    url_m = re.search(r"https://\S+", warg)
+                    if wlow == "run":
+                        mp = self.runner.cfg_mgr.home / "browser_monitors.json"
+                        if mp.is_file():
+                            try:
+                                loaded = json.loads(mp.read_text(encoding="utf-8"))
+                                for it in loaded[:3]:
+                                    if isinstance(it, dict) and str(it.get("url") or "").startswith("https://"):
+                                        targets.append(
+                                            {"name": str(it.get("name") or ""), "url": str(it["url"]), "note": str(it.get("note") or "")}
+                                        )
+                            except Exception:
+                                targets = []
+                    elif url_m:
+                        u = url_m.group(0).rstrip(".,;)")
+                        note = warg.replace(url_m.group(0), "").strip()
+                        targets.append({"name": "", "url": u, "note": note})
+
+                    t1 = await self._create_stage_task(
+                        run_id, coord_bot, "Stage 1: Harnessed Chrome Check", f"Check {len(targets)} HTTPS URL(s) and diff snapshots."
+                    )
+                    report_parts: list[str] = []
+                    if not targets:
+                        report_parts.append("No HTTPS URLs to monitor. Pass `watch https://example.com <note>` or add targets first.")
+                    else:
+                        try:
+                            for tgt in targets:
+                                _, nav_out = await self.runner.tools.execute(
+                                    "web_browser_agent", {"action": "navigate", "url": tgt["url"]}, ctx
+                                )
+                                _, shot_out = await self.runner.tools.execute(
+                                    "web_browser_agent", {"action": "screenshot"}, ctx
+                                )
+                                _, diff_out = await self.runner.tools.execute(
+                                    "local_swarm_tools",
+                                    {
+                                        "action": "browser_monitor",
+                                        "subaction": "diff_snapshot",
+                                        "name": tgt["name"],
+                                        "url": tgt["url"],
+                                        "note": tgt["note"],
+                                        "snapshot_text": nav_out[:2500],
+                                    },
+                                    ctx,
+                                )
+                                report_parts.append(
+                                    f"### Target: {tgt['url']} ({tgt['note'] or 'general check'})\n"
+                                    f"**Diff Result:**\n{diff_out}\n\n"
+                                    f"**Snapshot:**\n{nav_out[:1800]}\n\n{shot_out}"
+                                )
+                        finally:
+                            await self.runner.tools.execute("web_browser_agent", {"action": "close"}, ctx)
+                            report_parts.append("Chrome closed cleanly to free 8 GB M2 RAM.")
+
+                    raw_watch = "\n\n---\n\n".join(report_parts)
+                    await self._finish_stage_task(run_id, t1, coord_bot, "Stage 1: Harnessed Chrome Check", "completed", raw_watch, "browser_bridge+harness")
+
+                    t2 = await self._create_stage_task(
+                        run_id, coord_bot, "Stage 2: Monitor Change Summary", "Summarize page state and changes on local Qwen3-4B."
+                    )
+                    summary, model_used = await self._local_llm_synth(
+                        "You are a concise Browser Monitor Analyst. Report strictly what appeared in the snapshot and diff; never invent page data.",
+                        f"Summarize the browser monitor check for trigger `{arg}`. Highlight change status (`FIRST_CAPTURE` / `UNCHANGED` / `CHANGED`), key page facts, and answer any requested note.\nPreserve any `[AUTOBOTS_IMAGE:...]` tag verbatim if present.\n\n"
+                        + raw_watch[:7000],
+                    )
+                    if not summary:
+                        summary = raw_watch
+                    await self._finish_stage_task(run_id, t2, coord_bot, "Stage 2: Monitor Change Summary", "completed", summary, model_used)
+
+            elif kind == "review":
+                t1 = await self._create_stage_task(
+                    run_id, coord_bot, f"Stage 1: Jailed Document Extraction ({arg})", "Read & chunk document locally, via Mac Bridge, or Google Drive."
+                )
+                _, ext_raw = await self.runner.tools.execute(
+                    "local_swarm_tools", {"action": "doc_extract", "query": arg, "chunk_size": 3800, "max_chunks": 4}, ctx
+                )
+                try:
+                    ext_data = json.loads(ext_raw)
+                except Exception:
+                    ext_data = {"ok": False, "error": ext_raw[:400]}
+
+                if not ext_data.get("ok"):
+                    summary = f"Document review could not proceed: {ext_data.get('error', 'unknown error')}"
+                    model_used = "deterministic"
+                    await self._finish_stage_task(run_id, t1, coord_bot, f"Stage 1: Jailed Document Extraction ({arg})", "failed", summary, model_used)
+                else:
+                    chunks = list(ext_data.get("chunks") or [])
+                    fname = str(ext_data.get("filename") or arg)
+                    src = str(ext_data.get("source") or "unknown")
+                    await self._finish_stage_task(
+                        run_id,
+                        t1,
+                        coord_bot,
+                        f"Stage 1: Jailed Document Extraction ({fname})",
+                        "completed",
+                        f"Source: {src} | Pages: {ext_data.get('pages', '?')} | Chars: {ext_data.get('total_chars', 0)} | Chunks: {len(chunks)}",
+                        "deterministic",
+                    )
+
+                    t2 = await self._create_stage_task(
+                        run_id, coord_bot, "Stage 2: Sequential Chunk Extraction", f"Analyze {len(chunks)} chunk(s) confidentially on local Qwen3-4B."
+                    )
+                    chunk_notes: list[str] = []
+                    for ci, ch in enumerate(chunks, 1):
+                        note_txt, model_used = await self._local_llm_synth(
+                            "You are a confidential RFP/Contract/Document Analyst. Extract facts strictly from this chunk with zero invention.",
+                            f"Analyze Chunk {ci}/{len(chunks)} of `{fname}`. List concise bullets for:\n"
+                            "- Key Requirements / Scope\n- Commercial / Pricing Gaps\n- Technical / Compliance / Legal Risks\n- Open Questions\n\n"
+                            + ch,
+                        )
+                        chunk_notes.append(f"### Chunk {ci}/{len(chunks)}\n{note_txt}")
+                    bundle = "\n\n".join(chunk_notes)
+                    await self._finish_stage_task(run_id, t2, coord_bot, "Stage 2: Sequential Chunk Extraction", "completed", bundle, model_used)
+
+                    t3 = await self._create_stage_task(
+                        run_id, coord_bot, "Stage 3: Executive Red-Flag Synthesis", "Merge chunk findings into Go/No-Go checklist on local Qwen3-4B."
+                    )
+                    summary, model_used = await self._local_llm_synth(
+                        "You are an executive document reviewer. Keep output crisp, accurate, and 100% grounded in the extracted chunk notes.",
+                        f"Merge the notes below into one confidential **Executive Red-Flag Review & Go/No-Go Checklist** for `{fname}` (source: {src}):\n"
+                        "1. **Executive Summary** (2-3 sentences)\n2. **Top Strengths / Key Highlights**\n3. **Red Flags, Gaps & Risks**\n4. **Open Questions / Clarification Items**\n5. **Go / No-Go / Next Action**\n\n"
+                        + bundle[:7000],
+                    )
+                    if not summary:
+                        summary = bundle
+                    await self._finish_stage_task(run_id, t3, coord_bot, "Stage 3: Executive Red-Flag Synthesis", "completed", summary, model_used)
+
+            elif kind == "kb":
+                karg = arg.strip()
+                klow = karg.lower()
+                if klow == "list" or not klow:
+                    t1 = await self._create_stage_task(run_id, coord_bot, "Knowledge Base List", "List indexed documents.")
+                    _, summary = await self.runner.tools.execute("local_kb", {"action": "list"}, ctx)
+                    model_used = "deterministic"
+                    await self._finish_stage_task(run_id, t1, coord_bot, "Knowledge Base List", "completed", summary, model_used)
+                elif klow.startswith("index "):
+                    target = karg[6:].strip()
+                    t1 = await self._create_stage_task(run_id, coord_bot, f"KB Index ({target})", "Chunk & embed document with Nomic Embed Text v1.5.")
+                    _, summary = await self.runner.tools.execute("local_kb", {"action": "index", "query": target}, ctx)
+                    model_used = "nomic-embed-text-v1.5"
+                    await self._finish_stage_task(run_id, t1, coord_bot, f"KB Index ({target})", "completed", summary, model_used)
+                elif klow.startswith(("remove ", "delete ")):
+                    target = karg.split(None, 1)[1].strip()
+                    t1 = await self._create_stage_task(run_id, coord_bot, f"KB Delete ({target})", "Remove document from knowledge_base.db.")
+                    _, summary = await self.runner.tools.execute("local_kb", {"action": "delete", "query": target}, ctx)
+                    model_used = "deterministic"
+                    await self._finish_stage_task(run_id, t1, coord_bot, f"KB Delete ({target})", "completed", summary, model_used)
+                else:
+                    question = karg[4:].strip() if klow.startswith("ask ") else karg
+                    t1 = await self._create_stage_task(run_id, coord_bot, "Stage 1: Hybrid Semantic Search", f"FTS5 + Nomic v1.5 cosine search for: {question}")
+                    _, hits = await self.runner.tools.execute("local_kb", {"action": "search", "query": question, "top_k": 5}, ctx)
+                    await self._finish_stage_task(run_id, t1, coord_bot, "Stage 1: Hybrid Semantic Search", "completed", hits, "nomic-embed-text-v1.5")
+
+                    t2 = await self._create_stage_task(run_id, coord_bot, "Stage 2: Grounded Local RAG Answer", "Synthesize answer with citations on local Qwen3-4B.")
+                    summary, model_used = await self._local_llm_synth(
+                        "You are a grounded Knowledge Base assistant. Answer strictly from the retrieved chunks with inline `[filename, chunk #]` citations. If the chunks do not contain the answer, say so clearly.",
+                        f"Question: {question}\n\n{hits[:7000]}",
+                    )
+                    if not summary:
+                        summary = hits
+                    await self._finish_stage_task(run_id, t2, coord_bot, "Stage 2: Grounded Local RAG Answer", "completed", summary, model_used)
+
+            await self.db.execute(
+                "UPDATE swarm_runs SET status = 'completed', final_summary = ?, completed_at = ? WHERE id = ?",
+                (summary, utc_now(), run_id),
+            )
+            await self._post_board(run_id, coord_bot, "synthesis", summary)
+            await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "completed"})
+            if self._completion_cb is not None:
+                full_run = await self.get_run(run_id)
+                if full_run:
+                    await self._completion_cb(full_run)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_msg = f"{meta['title']} failed: {exc}"
+            await self.db.execute(
+                "UPDATE swarm_runs SET status = 'failed', final_summary = ?, completed_at = ? WHERE id = ?",
+                (err_msg, utc_now(), run_id),
+            )
+            await self._post_board(run_id, "system", "error", err_msg)
             await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "failed"})
             if self._completion_cb is not None:
                 full_run = await self.get_run(run_id)

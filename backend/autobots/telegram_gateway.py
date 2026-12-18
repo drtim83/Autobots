@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import io
 import re
 import secrets
@@ -32,7 +33,7 @@ from .macos_service import MacServiceManager
 from .memory import MemoryManager
 from .microsoft_workspace import MicrosoftWorkspaceClient
 from .scheduler import ProactiveScheduler
-from .swarm import SwarmOrchestrator
+from .swarm import LOCAL_SWARM_META, SwarmOrchestrator, is_job_hunt_trigger, match_local_swarm_trigger
 from .voice_transcriber import VoiceTranscriber
 
 
@@ -128,6 +129,28 @@ class TelegramGateway:
         allow = self.cfg_mgr.config.telegram_allowed_user_ids
         return bool(allow and user_id in allow)
 
+    def _lookup_bot_handle(self, handle: str) -> tuple[str | None, list[str]]:
+        """Resolve an @bot handle by exact ID or separator-stripped ID/name alias, else return close matches."""
+        q = (handle or "").strip().lower()
+        if not q:
+            return None, []
+        if self.bots.get_bot(q):
+            return q, []
+        all_bots = self.bots.list_bots()
+        norm_q = re.sub(r"[-_]+", "", q)
+        if norm_q:
+            matches = []
+            for b in all_bots:
+                bid = str(b.get("id") or "")
+                bname = str(b.get("name") or "")
+                if norm_q == re.sub(r"[-_]+", "", bid.lower()) or norm_q == re.sub(r"[-_]+", "", bname.lower()):
+                    matches.append(bid)
+            if len(matches) == 1:
+                return matches[0], []
+        all_bot_ids = [str(b.get("id") or "") for b in all_bots if b.get("id")]
+        suggestions = difflib.get_close_matches(q, all_bot_ids, n=3, cutoff=0.55)
+        return None, suggestions
+
     def _resolve_target_bot(
         self, chat_id: int, thread_id: int | None, text: str
     ) -> tuple[str, str]:
@@ -135,10 +158,11 @@ class TelegramGateway:
         stripped = text.strip()
         if stripped.startswith("@"):
             parts = stripped.split(None, 1)
-            candidate = parts[0][1:].lower()
-            if self.bots.get_bot(candidate):
+            candidate = parts[0][1:].rstrip(",:;.!?")
+            resolved_id, _ = self._lookup_bot_handle(candidate)
+            if resolved_id:
                 rem = parts[1] if len(parts) > 1 else ""
-                return candidate, rem
+                return resolved_id, rem
 
         # 2. Telegram Forum Topic mapping
         if thread_id is not None:
@@ -160,9 +184,9 @@ class TelegramGateway:
         stripped = (text or "").strip()
         found: list[str] = []
         for raw in re.findall(r"(?<![A-Za-z0-9._%+-])@([a-zA-Z0-9_-]+)", stripped):
-            cid = raw.lower()
-            if cid not in found and self.bots.get_bot(cid):
-                found.append(cid)
+            resolved_id, _ = self._lookup_bot_handle(raw)
+            if resolved_id and resolved_id not in found:
+                found.append(resolved_id)
             if len(found) >= 4:
                 break
         if len(found) >= 2:
@@ -197,6 +221,13 @@ class TelegramGateway:
             app.add_handler(CommandHandler("swarm", self._cmd_swarm))
             app.add_handler(CommandHandler("swarm_status", self._cmd_swarm_status))
             app.add_handler(CommandHandler("swarm_stop", self._cmd_swarm_stop))
+            app.add_handler(CommandHandler("jobhunt", self._cmd_jobhunt))
+            app.add_handler(CommandHandler("brief", self._cmd_brief))
+            app.add_handler(CommandHandler("prep", self._cmd_prep))
+            app.add_handler(CommandHandler("ops", self._cmd_ops))
+            app.add_handler(CommandHandler("watch", self._cmd_watch))
+            app.add_handler(CommandHandler("review", self._cmd_review))
+            app.add_handler(CommandHandler("kb", self._cmd_kb))
             app.add_handler(CommandHandler("delegate", self._cmd_delegate))
             app.add_handler(CommandHandler("memory", self._cmd_memory))
             app.add_handler(CommandHandler("skills", self._cmd_skills))
@@ -376,6 +407,7 @@ class TelegramGateway:
             "• /swarm <goal> — Launch multi-agent Coordinator + Workers\n"
             "• /swarm_status [run_id] — Inspect swarm runs\n"
             "• /swarm_stop <run_id> — Stop a running swarm\n"
+            "• /jobhunt — Launch 3-stage local Job Hunt Swarm (or just type 'job hunt')\n"
             "• /delegate <bot_id> <task> — Direct task handoff\n"
             "• /memory <query> — Search persistent FTS5 memory\n"
             "• /skills — List enabled curated & custom skills\n"
@@ -765,6 +797,102 @@ class TelegramGateway:
         except Exception as exc:
             await msg.reply_text(f"Error: {exc}")
 
+    async def _cmd_jobhunt(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg = update.effective_message
+        chat = update.effective_chat
+        if not msg or not chat:
+            return
+        goal = " ".join(context.args or []).strip() or "job hunt"
+        try:
+            run = await self.swarm.start_job_hunt_swarm(
+                goal=goal,
+                source_channel="telegram",
+                source_chat_id=str(chat.id),
+            )
+            await msg.reply_text(
+                f"🎯 Job Hunt Swarm launched ({run['id']}) on 100% local Qwen3-4B:\n"
+                "1. @job-hunter — Gmail dedup & LinkedIn triage\n"
+                "2. @browser-agent — Chrome Easy Apply & External ATS\n"
+                "3. Summary & 1-tap links on completion."
+            )
+        except Exception as exc:
+            await msg.reply_text(f"Error launching Job Hunt Swarm: {exc}")
+
+    async def _launch_local_swarm_reply(self, msg: Any, chat_id: int, kind: str, arg: str = "") -> None:
+        meta = LOCAL_SWARM_META[kind]
+        try:
+            run = await self.swarm.start_local_swarm(
+                kind=kind,
+                arg=arg,
+                source_channel="telegram",
+                source_chat_id=str(chat_id),
+            )
+            await msg.reply_text(
+                f"{meta['emoji']} {meta['title']} launched ({run['id']}) on 100% local Qwen3-4B.\n"
+                f"Coordinator: @{meta['bot']}\n"
+                "Final report will arrive here on completion."
+            )
+        except Exception as exc:
+            await msg.reply_text(f"Error launching {meta['title']}: {exc}")
+
+    async def _cmd_brief(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg, chat = update.effective_message, update.effective_chat
+        if msg and chat:
+            await self._launch_local_swarm_reply(msg, chat.id, "briefing", "")
+
+    async def _cmd_prep(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg, chat = update.effective_message, update.effective_chat
+        if not msg or not chat:
+            return
+        company = " ".join(context.args or []).strip()
+        if not company:
+            await msg.reply_text("Usage: /prep <company>")
+            return
+        await self._launch_local_swarm_reply(msg, chat.id, "prep", company)
+
+    async def _cmd_ops(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg, chat = update.effective_message, update.effective_chat
+        if msg and chat:
+            await self._launch_local_swarm_reply(msg, chat.id, "ops", "")
+
+    async def _cmd_watch(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg, chat = update.effective_message, update.effective_chat
+        if not msg or not chat:
+            return
+        arg = " ".join(context.args or []).strip() or "list"
+        await self._launch_local_swarm_reply(msg, chat.id, "watch", arg)
+
+    async def _cmd_review(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg, chat = update.effective_message, update.effective_chat
+        if not msg or not chat:
+            return
+        query = " ".join(context.args or []).strip()
+        if not query:
+            await msg.reply_text("Usage: /review <filename or Drive query>")
+            return
+        await self._launch_local_swarm_reply(msg, chat.id, "review", query)
+
+    async def _cmd_kb(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update):
+            return
+        msg, chat = update.effective_message, update.effective_chat
+        if not msg or not chat:
+            return
+        arg = " ".join(context.args or []).strip() or "list"
+        await self._launch_local_swarm_reply(msg, chat.id, "kb", arg)
+
     async def _cmd_delegate(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
             return
@@ -944,6 +1072,51 @@ class TelegramGateway:
                             f"{'✅ Approved' if approved else '❌ Denied'} {target.get('tool_name', '')} ({target['id']}) via Telegram."
                         )
                         return
+
+        stripped_raw = raw_text.strip()
+        if stripped_raw.startswith("@"):
+            first_tok = stripped_raw.split(None, 1)[0].rstrip(",:;.!?")
+            handle = first_tok[1:]
+            if handle and handle.lower() != self._bot_username.lower():
+                resolved_id, suggestions = self._lookup_bot_handle(handle)
+                if resolved_id is None:
+                    if suggestions:
+                        sugg_txt = ", ".join("@" + s for s in suggestions)
+                        await msg.reply_text(
+                            f"❓ Unknown bot '@{handle}'. Did you mean {sugg_txt}?\n"
+                            "Message was NOT forwarded to @optimus for safety. Please resend with the exact @bot handle."
+                        )
+                    else:
+                        avail = ", ".join("@" + b["id"] for b in self.bots.list_bots())
+                        await msg.reply_text(
+                            f"❓ Unknown bot '@{handle}'. Available bots: {avail}\n"
+                            "Message was NOT forwarded to @optimus for safety. Please resend with an exact @bot handle."
+                        )
+                    return
+
+        if not msg.photo and not msg.voice and not msg.document and is_job_hunt_trigger(raw_text):
+            try:
+                run = await self.swarm.start_job_hunt_swarm(
+                    goal=raw_text.strip(),
+                    source_channel="telegram",
+                    source_chat_id=str(chat.id),
+                )
+                await msg.reply_text(
+                    f"🎯 Job Hunt Swarm launched ({run['id']}) on 100% local Qwen3-4B:\n"
+                    "1. @job-hunter — Gmail dedup & LinkedIn triage\n"
+                    "2. @browser-agent — Chrome Easy Apply & External ATS\n"
+                    "3. Summary & 1-tap links on completion."
+                )
+            except Exception as exc:
+                await msg.reply_text(f"Error launching Job Hunt Swarm: {exc}")
+            return
+
+        if not msg.photo and not msg.voice and not msg.document:
+            ls_match = match_local_swarm_trigger(raw_text)
+            if ls_match:
+                ls_kind, ls_arg = ls_match
+                await self._launch_local_swarm_reply(msg, chat.id, ls_kind, ls_arg)
+                return
 
         target_bots, cleaned_text = self._resolve_target_bots(
             chat.id, getattr(msg, "message_thread_id", None), raw_text

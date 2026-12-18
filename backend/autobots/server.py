@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -35,7 +37,7 @@ from .memory import MemoryManager
 from .microsoft_workspace import MicrosoftWorkspaceClient
 from .prerequisites import PrerequisiteManager
 from .scheduler import ProactiveScheduler
-from .swarm import SwarmOrchestrator
+from .swarm import LOCAL_SWARM_META, SwarmOrchestrator, is_job_hunt_trigger, match_local_swarm_trigger
 from .telegram_gateway import TelegramGateway
 from .voice_transcriber import VoiceTranscriber
 from .workspaces import WorkspaceManager
@@ -486,13 +488,82 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
 
     # ── Local llama-server Manager ────────────────────────────────────────
 
+    def _mac_llama_bridge() -> tuple[str, str]:
+        url = os.environ.get("AUTOBOTS_BROWSER_BRIDGE_URL", "http://127.0.0.1:8789").strip().rstrip("/")
+        tok_path = rt.cfg_mgr.home / "mac_bridge.token"
+        token = tok_path.read_text(encoding="utf-8").strip() if tok_path.is_file() else ""
+        return url, token
+
+    async def _fetch_mac_health_summary() -> dict[str, Any]:
+        burl, btok = _mac_llama_bridge()
+        if not btok:
+            return {"online": False}
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=2.5) as client:
+                r = await client.get(f"{burl}/mac/health", headers={"X-Autobots-Token": btok})
+            if r.status_code != 200:
+                return {"online": False}
+            d = r.json()
+            return {
+                "online": True,
+                "chip": str(d.get("chip") or "Apple Silicon"),
+                "ram_total_gb": d.get("ram_total_gb", 0),
+                "ram_available_gb": d.get("ram_available_gb", 0),
+                "ram_used_pct": d.get("ram_used_pct", 0),
+                "disk_summary": str(d.get("disk_summary") or ""),
+                "battery_short": str(d.get("battery_short") or ""),
+                "llama_healthy": bool(d.get("llama_healthy")),
+                "llama_model": str(d.get("llama_model") or ""),
+                "llama_ram_mb": d.get("llama_ram_mb", 0),
+                "embed_healthy": bool(d.get("embed_healthy")),
+                "embed_model": str(d.get("embed_model") or "nomic-embed-text-v1.5.Q4_K_M.gguf"),
+                "embed_ram_mb": d.get("embed_ram_mb", 0),
+            }
+        except Exception:
+            return {"online": False}
+
     @app.get("/api/llama/status")
     async def llama_status() -> dict[str, Any]:
-        return await rt.llama_mgr.status()
+        st = await rt.llama_mgr.status()
+        st["mac"] = await _fetch_mac_health_summary()
+        return st
 
     @app.get("/api/llama/models")
     async def llama_models() -> dict[str, Any]:
-        models = rt.llama_mgr.list_local_models()
+        vm_models = rt.llama_mgr.list_local_models()
+        vm_has_chat = any(not m.get("is_embedding") for m in vm_models)
+        merged: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+
+        # When running on Cloud VM without local llama-server (or without VM chat models),
+        # prefer Mac Relay models FIRST so the selector defaults to the active Mac chat model.
+        if not rt.llama_mgr.find_binary() or not vm_has_chat:
+            burl, btok = _mac_llama_bridge()
+            if btok:
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=3.0) as client:
+                        resp = await client.get(
+                            f"{burl}/llama/models",
+                            headers={"X-Autobots-Token": btok},
+                        )
+                    if resp.status_code == 200:
+                        for rm in (resp.json() or {}).get("models") or []:
+                            rn = str(rm.get("name") or "").lower()
+                            if rn and rn not in seen_names:
+                                merged.append(rm)
+                                seen_names.add(rn)
+                except Exception:
+                    pass
+
+        for vm in vm_models:
+            vn = str(vm.get("name") or "").lower()
+            if vn and vn not in seen_names:
+                merged.append(vm)
+                seen_names.add(vn)
+
+        # Put non-embedding chat models FIRST (preserving Mac default order), embedding models last
+        models = [m for m in merged if not m.get("is_embedding")] + [m for m in merged if m.get("is_embedding")]
+
         if not models and await rt.llama_mgr.is_healthy():
             active_name = await rt.llama_mgr.get_running_model_name()
             models = [
@@ -536,6 +607,27 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
 
     @app.post("/api/llama/start")
     async def llama_start(req: LlamaStartReq) -> dict[str, Any]:
+        if not rt.llama_mgr.find_binary():
+            burl, btok = _mac_llama_bridge()
+            if btok:
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=50.0) as client:
+                        resp = await client.post(
+                            f"{burl}/llama/start",
+                            headers={"X-Autobots-Token": btok},
+                            json={
+                                "model_path": req.model_path,
+                                "ctx_size": req.ctx_size or 8192,
+                                "gpu_layers": req.gpu_layers if req.gpu_layers is not None else 99,
+                            },
+                        )
+                    if resp.status_code != 200:
+                        raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+                    return await rt.llama_mgr.status()
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Mac relay switch failed: {exc}")
         try:
             return await rt.llama_mgr.start(
                 model_path=req.model_path,
@@ -548,6 +640,15 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
 
     @app.post("/api/llama/stop")
     async def llama_stop() -> dict[str, Any]:
+        if not rt.llama_mgr.find_binary():
+            burl, btok = _mac_llama_bridge()
+            if btok:
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=10.0) as client:
+                        await client.post(f"{burl}/llama/stop", headers={"X-Autobots-Token": btok})
+                    return await rt.llama_mgr.status()
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Mac relay stop failed: {exc}")
         return await rt.llama_mgr.stop()
 
     # ── Bots CRUD & Chat ──────────────────────────────────────────────────
@@ -610,12 +711,96 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
 
     @app.post("/api/bots/{bot_id}/chat")
     async def chat_with_bot(bot_id: str, req: ChatReq) -> dict[str, Any]:
+        effective_bot_id = bot_id
+        user_message = req.message
+        session_id = req.session_id
+        stripped = (req.message or "").strip()
+        if stripped.startswith("@"):
+            parts = stripped.split(None, 1)
+            handle = parts[0][1:].rstrip(",:;.!?")
+            if handle:
+                q = handle.lower()
+                matched_id: str | None = None
+                if rt.bots.get_bot(q):
+                    matched_id = q
+                else:
+                    all_bots = rt.bots.list_bots()
+                    norm_q = re.sub(r"[-_]+", "", q)
+                    if norm_q:
+                        norm_matches = [
+                            str(b["id"])
+                            for b in all_bots
+                            if norm_q == re.sub(r"[-_]+", "", str(b.get("id") or "").lower())
+                            or norm_q == re.sub(r"[-_]+", "", str(b.get("name") or "").lower())
+                        ]
+                        if len(norm_matches) == 1:
+                            matched_id = norm_matches[0]
+                    if matched_id is None:
+                        all_ids = [str(b["id"]) for b in all_bots if b.get("id")]
+                        suggestions = difflib.get_close_matches(q, all_ids, n=3, cutoff=0.55)
+                        hint = (
+                            f" Did you mean {', '.join('@' + s for s in suggestions)}?"
+                            if suggestions
+                            else f" Available bots: {', '.join('@' + i for i in all_ids)}."
+                        )
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Unknown bot '@{handle}'.{hint} Message was NOT forwarded to @{bot_id}.",
+                        )
+                effective_bot_id = matched_id
+                user_message = parts[1] if len(parts) > 1 else ""
+                if effective_bot_id != bot_id:
+                    session_id = None
+        if is_job_hunt_trigger(user_message):
+            run = await rt.swarm.start_job_hunt_swarm(
+                goal=user_message.strip(),
+                source_channel="web",
+            )
+            return {
+                "session_id": session_id or "",
+                "bot_id": "job-hunter",
+                "text": (
+                    f"🎯 Job Hunt Swarm started (`{run['id']}`) on 100% local Qwen3-4B!\n"
+                    "1. **@job-hunter** — Gmail dedup & LinkedIn alert triage\n"
+                    "2. **@browser-agent** — Live Chrome Easy Apply & External ATS autofill\n"
+                    "3. **@job-hunter** — Consolidated summary table\n\n"
+                    "Watch live progress in the **Swarm** tab (and Telegram will also receive the final summary)."
+                ),
+                "model_used": "local/job-hunt-swarm",
+                "provider": "local",
+                "tool_calls": [],
+                "attachments": [],
+                "swarm_run_id": run["id"],
+            }
+        ls_match = match_local_swarm_trigger(user_message)
+        if ls_match:
+            ls_kind, ls_arg = ls_match
+            meta = LOCAL_SWARM_META[ls_kind]
+            run = await rt.swarm.start_local_swarm(
+                kind=ls_kind,
+                arg=ls_arg,
+                source_channel="web",
+            )
+            return {
+                "session_id": session_id or "",
+                "bot_id": meta["bot"],
+                "text": (
+                    f"{meta['emoji']} **{meta['title']}** started (`{run['id']}`) on 100% local Qwen3-4B!\n"
+                    f"Coordinator: **@{meta['bot']}** | Trigger: `{ls_kind}{(': ' + ls_arg) if ls_arg else ''}`\n\n"
+                    "Watch live progress in the **Swarm** tab (and Telegram will also receive the final report)."
+                ),
+                "model_used": f"local/{ls_kind}-swarm",
+                "provider": "local",
+                "tool_calls": [],
+                "attachments": [],
+                "swarm_run_id": run["id"],
+            }
         try:
             return await rt.runner.run_turn(
-                bot_id=bot_id,
-                user_message=req.message,
+                bot_id=effective_bot_id,
+                user_message=user_message,
                 channel="web",
-                session_id=req.session_id,
+                session_id=session_id,
                 policy_override=req.policy_override,
             )
         except KeyError as exc:
@@ -635,6 +820,38 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         if not run:
             raise HTTPException(status_code=404, detail="Swarm run not found")
         return run
+
+    @app.post("/api/swarm/job-hunt")
+    async def start_job_hunt_swarm_api(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        goal = str((body or {}).get("goal") or "job hunt").strip()
+        max_jobs = int((body or {}).get("max_jobs") or 3)
+        return await rt.swarm.start_job_hunt_swarm(
+            goal=goal,
+            source_channel="web",
+            max_jobs=max_jobs,
+        )
+
+    @app.post("/api/swarm/local")
+    async def start_local_swarm_api(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        kind = str((body or {}).get("kind") or "").strip().lower()
+        arg = str((body or {}).get("arg") or "").strip()
+        try:
+            run = await rt.swarm.start_local_swarm(
+                kind=kind,
+                arg=arg,
+                source_channel="web",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "run": run}
 
     @app.post("/api/swarm")
     async def start_swarm(req: SwarmStartReq) -> dict[str, Any]:

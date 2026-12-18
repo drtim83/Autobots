@@ -47,7 +47,7 @@ class MemoryManager:
         now = utc_now()
         emb_json = ""
         if self.router is not None:
-            vec = await self.router.embed(content)
+            vec = await self.router.embed(content, task="document")
             if vec:
                 emb_json = json.dumps(vec)
         await self.db.execute(
@@ -96,7 +96,7 @@ class MemoryManager:
                 candidates[r["id"]] = r
 
         # Optional vector similarity boost if embeddings exist
-        query_vec = await self.router.embed(query) if self.router is not None else None
+        query_vec = await self.router.embed(query, task="query") if self.router is not None else None
         if query_vec:
             vec_where = (
                 "WHERE (bot_id = ? OR bot_id = 'shared') AND embedding_json != ''"

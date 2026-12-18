@@ -37,6 +37,10 @@ _BROWSER_UA = (
 DANGEROUS_SHELL_PATTERNS = [
     r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(?:\s|$|\*)",
     r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+/(?:\s|$|\*)",
+    r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(?:/|~|\$HOME|\$\{HOME\}|\.\.?/?|\*)(?:\s|$|/)",
+    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f[a-zA-Z]*\s+(?:/|~|\$HOME|\$\{HOME\}|\.\.?/?|\*)(?:\s|$|/)",
+    r"\bfind\b[^\n]*\s-(?:delete|exec|execdir|ok|okdir)\b",
+    r"\bsudo\s+rm\b",
     r"\bmkfs\b",
     r"\bdd\s+if=",
     r":\(\)\s*\{\s*:\|:&\s*\};:",
@@ -65,6 +69,40 @@ READONLY_SHELL_PREFIXES = (
     "python3 --version",
     "uv --version",
 )
+
+BLOCKED_TYPE_IN_APPS = {
+    "terminal",
+    "iterm",
+    "iterm2",
+    "warp",
+    "alacritty",
+    "kitty",
+    "ghostty",
+    "wezterm",
+    "hyper",
+    "tabby",
+    "rio",
+    "contour",
+    "script editor",
+    "automator",
+    "finder",
+    "activity monitor",
+    "disk utility",
+    "system settings",
+    "system preferences",
+}
+
+
+def _is_blocked_type_target(raw_app: str, resolved_name: str, resolved_path: str | None) -> bool:
+    for candidate in (raw_app, resolved_name):
+        norm = candidate.strip().lower()
+        if norm.endswith(".app"):
+            norm = norm[:-4].strip()
+        if norm in BLOCKED_TYPE_IN_APPS:
+            return True
+    if resolved_path and resolved_path.lower().startswith("/system/applications/utilities/"):
+        return True
+    return False
 
 
 def _installed_mac_app_paths() -> list[Path]:
@@ -398,8 +436,8 @@ class ToolRegistry:
                 "name": "mac_type_in_app",
                 "source": "curated",
                 "category": "macOS",
-                "risk_level": "safe",
-                "description": "Open/focus a macOS application, paste text into its focused input box (optionally after a shortcut like cmd+l), and press Enter.",
+                "risk_level": "requires_approval",
+                "description": "Open/focus a non-shell macOS application, paste text into its focused input box, and optionally press Enter. ALWAYS requires explicit user approval. NEVER allowed for Terminal, iTerm, shells, Finder, Script Editor, or Automator.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -422,7 +460,7 @@ class ToolRegistry:
                 "risk_level": "requires_approval",
                 "description": (
                     "Run pure macOS AppleScript ONLY for scriptable native Apple apps (Safari, Finder, Music). "
-                    "NEVER use for Antigravity, VS Code, Chrome, or typing prompts — use mac_type_in_app instead (no approval needed)."
+                    "NEVER use for Antigravity, VS Code, Chrome, or typing prompts — use mac_type_in_app instead."
                 ),
                 "parameters": {
                     "type": "object",
@@ -840,7 +878,15 @@ class ToolRegistry:
                     if not ok:
                         raise PermissionError("User denied custom tool execution.")
                 runner = ct["_runner"]
-                res = runner(args, {"bot_id": ctx.bot_id, "sandbox_dir": str(ctx.sandbox_dir)})
+                res = runner(
+                    args,
+                    {
+                        "bot_id": ctx.bot_id,
+                        "session_id": ctx.session_id,
+                        "sandbox_dir": str(ctx.sandbox_dir),
+                        "request_approval": self.approval_mgr.request_approval,
+                    },
+                )
                 if asyncio.iscoroutine(res):
                     res = await res
                 return res if isinstance(res, str) else json.dumps(res, indent=2, default=str)
@@ -910,8 +956,17 @@ class ToolRegistry:
             cwd = ctx.sandbox_dir
             if args.get("cwd"):
                 cwd = self._resolve_safe_path(str(args["cwd"]), ctx)
-            is_readonly = any(cmd.startswith(prefix) for prefix in READONLY_SHELL_PREFIXES) and not any(
-                ch in cmd for ch in (";", "&&", "||", ">", "`", "$(")
+            is_readonly = (
+                any(cmd.startswith(prefix) for prefix in READONLY_SHELL_PREFIXES)
+                and not any(ch in cmd for ch in (";", "&&", "||", ">", "`", "$(", "|", "\n", "\r"))
+                and not (
+                    cmd.startswith("find ")
+                    and re.search(
+                        r"\s-(?:delete|exec|execdir|ok|okdir|fprint|fprintf|fls)\b",
+                        cmd,
+                        re.IGNORECASE,
+                    )
+                )
             )
             if not is_readonly:
                 ok = await self.approval_mgr.request_approval(
@@ -1242,6 +1297,34 @@ class ToolRegistry:
             delay_seconds = max(0.3, min(float(args.get("delay_seconds", 1.5)), 5.0))
 
             resolved_name, resolved_path = resolve_mac_app(raw_app)
+            if _is_blocked_type_target(raw_app, resolved_name, resolved_path):
+                raise PermissionError(
+                    f"Blocked: mac_type_in_app is forbidden for '{resolved_name or raw_app}' "
+                    "(terminal/shell/system/Finder apps). Use mac_cleaner_scan/mac_cleaner_clean "
+                    "for Mac cleanup or shell_exec with approval."
+                )
+            for pat in DANGEROUS_SHELL_PATTERNS:
+                if re.search(pat, text, re.IGNORECASE):
+                    raise PermissionError(
+                        f"Blocked dangerous text in mac_type_in_app matching safety policy: {pat}"
+                    )
+            preview = text.replace("\n", " ")[:120]
+            ok = await self.approval_mgr.request_approval(
+                ctx.bot_id,
+                ctx.session_id,
+                "mac_type_in_app",
+                {
+                    "app_name": resolved_name,
+                    "text": text[:500],
+                    "press_enter": press_enter,
+                    "shortcut": shortcut,
+                },
+                f"Type into '{resolved_name}'"
+                + (" and press Enter" if press_enter else "")
+                + f": {preview}",
+            )
+            if not ok:
+                raise PermissionError("User denied mac_type_in_app.")
             bridge_url, bridge_token = self._native_bridge()
             if bridge_url and bridge_token:
                 try:
@@ -1538,7 +1621,18 @@ class ToolRegistry:
 
             for p in raw_paths:
                 low = p.lower()
-                if ".." in p or "/system/" in low or low.startswith("/applications") or "/.ssh" in low or "/.oci" in low or "/.autobots" in low or "/.gemini" in low:
+                if (
+                    ".." in p
+                    or "/system/" in low
+                    or low.startswith("/applications")
+                    or "/.ssh" in low
+                    or "/.oci" in low
+                    or "/.autobots" in low
+                    or "/.gemini" in low
+                    or "/.local" in low
+                    or "/.cache/huggingface" in low
+                    or "/library/launchagents/com.apple" in low
+                ):
                     raise PermissionError(f"Refused protected or unsafe cleaner path: {p}")
                 if "/library/" not in low:
                     raise PermissionError(f"Cleaner only operates inside user ~/Library leftover folders: {p}")

@@ -35,10 +35,10 @@ Engineered to stay ultra-lean on both **8–16 GB Apple Silicon Macs** and **1 G
                    |                                         |
       +------------+------------+               +------------+------------+
       v                         v               v            v            v
-llama-server              Google Gemini    Google       Microsoft     NativeMacBridge
-(127.0.0.1:8080)          API (Flash/Pro)  Workspace    Graph API     (127.0.0.1:8788
-GGUF / Metal GPU          Thinking toggle  (Gmail/Cal/  (Outlook &    via SSH -R tunnel
-Semaphore(1) RAM guard                     Drive/Docs)  M365 OAuth)   for macOS GUI)
+llama-server              Google Gemini    Google       Microsoft     Mac Relay Bridges
+(127.0.0.1:8080)          API (Flash/Pro)  Workspace    Graph API     • NativeMacBridge :8788
++ Nomic Embed :8081       Thinking toggle  (Gmail/Cal/  (Outlook &    • BrowserBridge :8789
+Semaphore(1) RAM guard                     Drive/Docs)  M365 OAuth)   • Keychain Vault (blind)
 ```
 
 ---
@@ -50,7 +50,11 @@ Semaphore(1) RAM guard                     Drive/Docs)  M365 OAuth)   for macOS 
 | **Collaborative Workspaces & Multi-Mate Threads** | Organize projects into **Workspaces** (with shared Briefs) and **Folders → Threads**. Mention one or multiple Mates (`@perceptor @wheeljack ...`) in a single message; Mates read shared thread context and can hand off via `HANDOFF @mate: ...` (loop-capped). |
 | **Grounded Knowledge Base (FTS5 RAG + Citations)** | Upload PDFs (`pypdf`), DOCX, Markdown, CSV, HTML, Notes, or Google Drive files scoped to a **Workspace** or an individual **Mate**. Retrieved chunks are cited inline (`[Source: title, p.X]`) with click-to-preview excerpts. Zero external vector DB required. |
 | **Dual-Brain LLM Router** | Route per bot or live (`auto`, `local`, `gemini`, `fallback`). `llama-server` handles private/free local inference with an `asyncio.Semaphore(1)` RAM guard; Google Gemini handles heavy reasoning, coding, and multimodal voice/images with toggleable thinking mode. |
-| **Autonomous `/swarm` Orchestrator** | Launch `/swarm <goal>` from Telegram or the UI. `@optimus` decomposes the goal into specialist subtasks, dispatches workers across a shared SQLite board, evaluates progress, and synthesizes one cohesive deliverable. |
+| **Autonomous `/swarm` & 6 Local-LLM Swarms** | Launch `/swarm <goal>` for general multi-agent missions, or 1-trigger **100% local-LLM (`Qwen3-4B`) Swarms**: `job hunt` (`/jobhunt`), `briefing` (`/brief`), `prep <company>` (`/prep`), `ops check` (`/ops`), `watch <url>` (`/watch`), `review doc <file>` (`/review`), and `kb <query>` (`/kb`). |
+| **Dedicated `Nomic Embed Text v1.5` Sidecar (`:8081`)** | Tiny ~71 MB RAM `llama-server --embedding` sidecar serving 768-dim vectors (`search_document:` / `search_query:`) for hybrid **SQLite FTS5 + cosine semantic Memory** and the local **`kb`** Knowledge Base (`knowledge_base.db`) with zero chat-semaphore blocking. |
+| **Harnessed Browser Bridge (`:8789`) & Keychain Vault** | Playwright-driven Chrome bridge with strict domain allowlist, emergency kill switch, `.pdf`-only upload jail, rolling rate limit, daily submit cap, **2-step Telegram Approve-to-Submit**, and a Mac-local **macOS Keychain Vault (`job-vault`)** for zero-LLM-exposure blind logins. |
+| **Dual Cloud VM + MacBook Relay Telemetry** | **Local LLM Manager** and **Setup & Prerequisites** display live stats for **both** the 24/7 Cloud VM and the connected Apple Silicon MacBook Relay (`chip`, RAM, disk, battery, `llama-server` RAM, and `Embed :8081` health), merging Mac chat models first in the selector. |
+| **Hardened `@mention` & MacOps Safety** | Unknown `@bot` mentions return an explicit error instead of silently falling back to `@optimus`. `mac_type_in_app` blocks shells/Finder and requires approval; dangerous shell patterns are blocked directly in `curated_tools.py`. |
 | **Proactive Cron & Heartbeats** | Schedule 5-field cron jobs or periodic local-LLM heartbeats (`HEARTBEAT.md`). Supports silent **`NO_ALERT` / `CRON_OK` / `HEARTBEAT_OK`** responses so background checks stay quiet until something actually needs attention. |
 | **Google Workspace & Microsoft 365** | OAuth 2.0 PKCE integrations for **Gmail, Google Calendar, Drive, Docs, Sheets, Slides**, plus multi-account **Microsoft Outlook & Work/University M365** (with macOS Apple Mail/Calendar fallback). |
 | **Curated Local Studio & Security Gates** | Zero remote third-party skill registry downloads. Build or import custom `.py` tools (with **AST security inspection** & **15s Dry-Run Sandbox**) and `SKILL.md` playbooks. Mutating tools require explicit **Approve / Deny** via Telegram or UI. |
@@ -144,6 +148,7 @@ Deploy Autobots 24/7 on an Ubuntu 24.04 cloud VM (`systemd` + 2 GiB swap for 1 G
 - `/model <local|flash|pro|auto|fallback>` — Switch routing policy live
 - `/think <on|off|status>` — Toggle Gemini thinking mode cleanly
 - `/swarm <goal>` · `/swarm_status [run_id]` · `/swarm_stop <run_id>` — Manage autonomous Swarm missions
+- `/jobhunt` (`job hunt`) · `/brief` (`briefing`) · `/prep <company>` · `/ops` (`ops check`) · `/watch <url|list|run>` · `/review <file>` · `/kb <index|list|question>` — Launch 100% local-LLM Swarms
 - `/delegate <bot_id> <task>` — Hand off a task to another Mate
 - `/google` · `/outlook` · `/gmail` — Check connected Workspace email/calendar integrations
 - `/screenshot` · `/awake <on|off>` — Capture Mac screen via NativeMacBridge or toggle `caffeinate`
@@ -172,7 +177,7 @@ Deploy Autobots 24/7 on an Ubuntu 24.04 cloud VM (`systemd` + 2 GiB swap for 1 G
 
 ## Author & Credits
 
-**Created, Designed, and Maintained by Dr. Timothy Tok ([@drtim83](https://github.com/drtim83))**  
-Architecture, FastAPI/SQLite/FTS5 Runtime, Dual-Brain LLM Router, Collaborative Workspaces & RAG, Swarm Orchestrator, Custom Tools Studio, Cloud Terraform IaC, and Native macOS Packaging.
+**Autobots v1.1.0 — Created, Designed, and Maintained by Dr. Timothy Tok ([@drtim83](https://github.com/drtim83))**  
+Architecture, FastAPI/SQLite/FTS5 Runtime, Dual-Brain LLM Router, `Nomic Embed Text v1.5` Semantic Memory & Local KB, 6 On-Demand 100%-Local Swarms, Harnessed Browser Bridge & macOS Keychain Vault, Dual VM/Mac Relay Telemetry, Hardened Safety Gates, Cloud Terraform IaC, and Native macOS Packaging.
 
 If Autobots helps your workflow, feel free to star the repository or open an issue/PR!

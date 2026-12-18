@@ -106,6 +106,53 @@ class PrerequisiteManager:
                 pass
         return platform.processor() or platform.machine()
 
+    async def _fetch_mac_relay_info(self) -> dict[str, Any]:
+        tok_path = self.cfg_mgr.home / "mac_bridge.token"
+        if not tok_path.is_file():
+            return {"online": False, "llama_healthy": False, "llama_model": "", "models": []}
+        try:
+            token = tok_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return {"online": False, "llama_healthy": False, "llama_model": "", "models": []}
+        if not token:
+            return {"online": False, "llama_healthy": False, "llama_model": "", "models": []}
+        headers = {"X-Autobots-Token": token}
+        try:
+            async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+                hr = await client.get("http://127.0.0.1:8789/mac/health", headers=headers)
+                if hr.status_code != 200:
+                    return {"online": False, "llama_healthy": False, "llama_model": "", "models": []}
+                hd = hr.json()
+                models: list[dict[str, Any]] = []
+                try:
+                    mr = await client.get("http://127.0.0.1:8789/llama/models", headers=headers)
+                    if mr.status_code == 200:
+                        models = list(mr.json().get("models") or [])
+                except Exception:
+                    models = []
+                return {
+                    "online": True,
+                    "llama_healthy": bool(hd.get("llama_healthy")),
+                    "llama_model": str(hd.get("llama_model") or ""),
+                    "models": models,
+                    "mac": {
+                        "online": True,
+                        "chip": str(hd.get("chip") or "Apple Silicon"),
+                        "ram_total_gb": hd.get("ram_total_gb", 0),
+                        "ram_available_gb": hd.get("ram_available_gb", 0),
+                        "ram_used_pct": hd.get("ram_used_pct", 0),
+                        "disk_summary": str(hd.get("disk_summary") or ""),
+                        "battery_short": str(hd.get("battery_short") or ""),
+                        "llama_healthy": bool(hd.get("llama_healthy")),
+                        "llama_ram_mb": hd.get("llama_ram_mb", 0),
+                        "embed_healthy": bool(hd.get("embed_healthy")),
+                        "embed_model": str(hd.get("embed_model") or ""),
+                        "embed_ram_mb": hd.get("embed_ram_mb", 0),
+                    },
+                }
+        except Exception:
+            return {"online": False, "llama_healthy": False, "llama_model": "", "models": []}
+
     async def check_all(self) -> dict[str, Any]:
         vm = psutil.virtual_memory()
         ram_gb = round(vm.total / (1024**3), 1)
@@ -114,19 +161,67 @@ class PrerequisiteManager:
         llama_bin = self.llama_mgr.find_binary()
         llama_healthy = await self.llama_mgr.is_healthy()
         models = self.llama_mgr.list_local_models()
-        chat_models = [m for m in models if not m["is_embedding"]]
+        chat_models = [m for m in models if not m.get("is_embedding")]
+        from_relay = False
+        relay: dict[str, Any] = {"online": False, "llama_healthy": False, "llama_model": "", "models": []}
+        if not llama_bin or not chat_models or not brew_path:
+            relay = await self._fetch_mac_relay_info()
+            if relay.get("models"):
+                seen_names = {str(m.get("name") or "").lower() for m in models}
+                for rm in relay["models"]:
+                    rname = str(rm.get("name") or "").lower()
+                    if rname and rname not in seen_names:
+                        models.append(rm)
+                        seen_names.add(rname)
+                        if not rm.get("is_embedding"):
+                            from_relay = True
+                chat_models = [m for m in models if not m.get("is_embedding")]
 
         gemini_key = self.cfg_mgr.get_secret("GEMINI_API_KEY")
         tg_token = self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN")
         allow_ids = self.cfg_mgr.config.telegram_allowed_user_ids
 
+        relay_online = bool(relay.get("online"))
+        llama_ok = bool(llama_bin) or relay_online
+        if llama_bin:
+            llama_detail = f"{llama_bin} ({'running' if llama_healthy else 'stopped'})"
+        elif relay_online:
+            status_word = "ONLINE" if (llama_healthy or relay.get("llama_healthy")) else "stopped"
+            llama_detail = f"MacBook Relay ({status_word} · {relay.get('llama_model') or 'llama-server'})"
+        else:
+            llama_detail = "Not found. Click Install via Homebrew or set binary path."
+
+        if from_relay and chat_models:
+            names = ", ".join(str(m.get("name") or "") for m in chat_models[:3])
+            models_detail = f"{len(chat_models)} MacBook Relay chat model(s) detected: {names}"
+        elif models:
+            models_detail = f"{len(chat_models)} chat model(s), {len(models) - len(chat_models)} embedding model(s) detected"
+        else:
+            models_detail = "No local .gguf chat models found yet. Download one from the curated catalog."
+
+        if sys.platform.startswith("linux") and relay_online:
+            recommendation = (
+                "Cloud VM Controller + MacBook Apple Silicon Relay ONLINE — local GGUFs run on Mac GPU at $0."
+            )
+        elif ram_gb <= 10:
+            recommendation = (
+                "8 GB Apple Silicon detected: keep local GGUFs <= 3B-4B Q4_K_M (~2-3 GB) and offload heavy tasks to Gemini."
+            )
+        else:
+            recommendation = (
+                "16 GB+ memory detected: can comfortably run 7B-8B Q4_K_M models alongside Gemini."
+            )
+
         checks = [
             {
                 "id": "homebrew",
                 "name": "Homebrew Package Manager",
-                "ok": bool(brew_path),
+                "ok": bool(brew_path) or relay_online,
                 "required": False,
-                "detail": brew_path or "Not found (optional, used to install llama.cpp cleanly)",
+                "detail": (
+                    brew_path
+                    or ("Managed on MacBook Relay (not required on Cloud VM)" if relay_online else "Not found (optional, used to install llama.cpp cleanly)")
+                ),
                 "install_hint": '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"',
             },
             {
@@ -140,13 +235,9 @@ class PrerequisiteManager:
             {
                 "id": "llama_cpp",
                 "name": "llama.cpp (llama-server)",
-                "ok": bool(llama_bin),
+                "ok": llama_ok,
                 "required": False,
-                "detail": (
-                    f"{llama_bin} ({'running' if llama_healthy else 'stopped'})"
-                    if llama_bin
-                    else "Not found. Click Install via Homebrew or set binary path."
-                ),
+                "detail": llama_detail,
                 "install_hint": "brew install llama.cpp",
             },
             {
@@ -154,11 +245,7 @@ class PrerequisiteManager:
                 "name": "Local GGUF Models",
                 "ok": len(chat_models) > 0,
                 "required": False,
-                "detail": (
-                    f"{len(chat_models)} chat model(s), {len(models) - len(chat_models)} embedding model(s) detected"
-                    if models
-                    else "No local .gguf chat models found yet. Download one from the curated catalog."
-                ),
+                "detail": models_detail,
                 "install_hint": "Download Qwen 2.5 3B Q4_K_M (~2.0 GB) below",
             },
             {
@@ -194,11 +281,8 @@ class PrerequisiteManager:
                 "chip": self._get_chip_name(),
                 "ram_total_gb": ram_gb,
                 "ram_available_gb": round(vm.available / (1024**3), 2),
-                "recommendation": (
-                    "8 GB Apple Silicon detected: keep local GGUFs <= 3B-4B Q4_K_M (~2-3 GB) and offload heavy tasks to Gemini."
-                    if ram_gb <= 10
-                    else "16 GB+ memory detected: can comfortably run 7B-8B Q4_K_M models alongside Gemini."
-                ),
+                "recommendation": recommendation,
+                "mac": relay.get("mac") or {"online": False},
             },
             "checks": checks,
             "ready_for_chat": ready_llm,

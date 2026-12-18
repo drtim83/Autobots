@@ -198,7 +198,7 @@ export function ModelsPage({
       )}
 
       {status && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4">
             <div className="text-xs text-slate-400">llama-server Status</div>
             <div className={`text-lg font-bold mt-1 ${status.healthy ? 'text-emerald-400' : 'text-amber-400'}`}>
@@ -207,6 +207,11 @@ export function ModelsPage({
             <div className="text-[11px] font-mono text-slate-400 mt-1 truncate" title={status.active_model_name || ''}>
               {status.host}:{status.port} {status.pid ? `· PID ${status.pid}` : status.active_model_name ? `· ${status.active_model_name}` : ''}
             </div>
+            {status.mac?.embed_healthy && (
+              <div className="text-[11px] font-mono text-emerald-400/90 mt-1 truncate">
+                Embed :8081 ONLINE · nomic-v1.5
+              </div>
+            )}
           </div>
 
           <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4">
@@ -214,19 +219,41 @@ export function ModelsPage({
               <Cpu className="w-3.5 h-3.5" /> llama-server RAM
             </div>
             <div className="text-lg font-bold text-white mt-1">
-              {status.relayed_from_mac ? 'Mac GPU (Relay)' : `${status.process_ram_mb} MB`}
+              {status.mac?.online && status.mac?.llama_ram_mb
+                ? `${status.mac.llama_ram_mb} MB`
+                : status.relayed_from_mac
+                  ? 'Mac GPU (Relay)'
+                  : `${status.process_ram_mb} MB`}
             </div>
-            <div className="text-[11px] text-slate-400 mt-1">Concurrency guard: 1 local inference at a time</div>
+            <div className="text-[11px] text-slate-400 mt-1">
+              {status.mac?.online
+                ? `Mac GPU · Embed ${status.mac.embed_ram_mb || 0} MB`
+                : 'Concurrency guard: 1 local inference at a time'}
+            </div>
           </div>
 
           <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4">
             <div className="text-xs text-slate-400 flex items-center gap-1">
-              <HardDrive className="w-3.5 h-3.5" /> {status.relayed_from_mac ? 'Host Memory (Cloud VM)' : 'System Unified Memory'}
+              <HardDrive className="w-3.5 h-3.5" /> Azure Cloud VM Memory
             </div>
             <div className="text-lg font-bold text-white mt-1">
               {status.system_ram_available_gb} GB free / {status.system_ram_total_gb} GB
             </div>
             <div className="text-[11px] text-slate-400 mt-1">{status.system_ram_used_pct}% used</div>
+          </div>
+
+          <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4">
+            <div className="text-xs text-slate-400 flex items-center gap-1">
+              <HardDrive className="w-3.5 h-3.5" /> MacBook ({status.mac?.chip || 'Relay'})
+            </div>
+            <div className={`text-lg font-bold mt-1 ${status.mac?.online ? 'text-white' : 'text-amber-400'}`}>
+              {status.mac?.online ? `${status.mac.ram_available_gb} GB free / ${status.mac.ram_total_gb} GB` : 'OFFLINE'}
+            </div>
+            <div className="text-[11px] text-slate-400 mt-1 truncate" title={status.mac?.disk_summary || ''}>
+              {status.mac?.online
+                ? `${status.mac.ram_used_pct}% used · ${status.mac.disk_summary}${status.mac.battery_short ? ` · ${status.mac.battery_short}` : ''}`
+                : 'Start browser bridge / tunnel on Mac'}
+            </div>
           </div>
         </div>
       )}
@@ -244,7 +271,7 @@ export function ModelsPage({
             >
               {models.map((m) => (
                 <option key={m.path} value={m.path}>
-                  {m.name} {m.relayed ? '' : `(${m.size_gb} GB)`} {m.is_embedding ? '[Embed]' : ''}
+                  {m.name} {m.size_gb > 0 ? `(${m.size_gb} GB)` : ''} {m.is_embedding ? '[Embed]' : ''}
                 </option>
               ))}
             </select>
