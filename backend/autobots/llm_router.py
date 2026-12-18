@@ -16,6 +16,10 @@ import httpx
 from .config import ConfigManager
 from .llama_manager import LlamaManager
 
+# Official Gemini dummy validator bypass for functionCall parts originating from
+# non-Gemini providers (e.g. local llama.cpp) or history lacking thought_signatures.
+_SKIP_THOUGHT_SIGNATURE = b"skip_thought_signature_validator"
+
 
 @dataclass
 class ToolCallRequest:
@@ -251,13 +255,57 @@ class LLMRouter:
         if len(system_text) > max_sys_chars:
             system_text = system_text[:max_sys_chars].rstrip() + "\n...[trimmed]"
 
+        def _msg_chars(msg: dict[str, Any]) -> int:
+            base = len(str(msg.get("content") or ""))
+            if msg.get("tool_calls"):
+                base += len(json.dumps(msg["tool_calls"]))
+            return base
+
+        last_user_idx = -1
+        for idx, msg in enumerate(non_system_messages):
+            if msg.get("role") == "user":
+                last_user_idx = idx
+
         while (
-            len(non_system_messages) > 1
-            and len(system_text) + sum(len(str(m.get("content") or "")) for m in non_system_messages) > budget_chars
+            last_user_idx > 0
+            and len(system_text) + sum(_msg_chars(m) for m in non_system_messages) > budget_chars
         ):
             non_system_messages.pop(0)
-            while len(non_system_messages) > 1 and non_system_messages[0].get("role") == "tool":
+            last_user_idx -= 1
+            while last_user_idx > 0 and non_system_messages[0].get("role") == "tool":
                 non_system_messages.pop(0)
+                last_user_idx -= 1
+
+        # Trim oversized tool outputs (then user prompt if needed) while keeping the
+        # trailing user query intact for chat templates such as Qwen3.5's Jinja template.
+        overflow = (len(system_text) + sum(_msg_chars(m) for m in non_system_messages)) - budget_chars
+        if overflow > 0:
+            marker = "\n...[trimmed for local context]"
+            tool_indices = sorted(
+                (i for i, m in enumerate(non_system_messages) if m.get("role") == "tool"),
+                key=lambda i: len(str(non_system_messages[i].get("content") or "")),
+                reverse=True,
+            )
+            for ti in tool_indices:
+                if overflow <= 0:
+                    break
+                cur = str(non_system_messages[ti].get("content") or "")
+                reducible = len(cur) - 400
+                if reducible <= 0:
+                    continue
+                cut = min(reducible, overflow + len(marker))
+                keep = max(400, len(cur) - cut)
+                non_system_messages[ti]["content"] = cur[:keep].rstrip() + marker
+                overflow -= len(cur) - len(non_system_messages[ti]["content"])
+
+            if overflow > 0 and last_user_idx >= 0:
+                u_cur = str(non_system_messages[last_user_idx].get("content") or "")
+                if len(u_cur) > 600:
+                    keep = max(400, len(u_cur) - overflow - len(marker))
+                    non_system_messages[last_user_idx]["content"] = u_cur[:keep].rstrip() + marker
+
+        if not any(m.get("role") == "user" for m in non_system_messages):
+            non_system_messages.insert(0, {"role": "user", "content": "Continue."})
 
         openai_messages: list[dict[str, Any]] = []
         if system_text:
@@ -361,15 +409,22 @@ class LLMRouter:
                 parts = []
                 if text:
                     parts.append(types.Part.from_text(text=text))
-                for tc in m.get("tool_calls") or []:
+                for tc_idx, tc in enumerate(m.get("tool_calls") or []):
                     ts = tc.get("thought_signature")
-                    if isinstance(ts, bytes) and ts:
+                    if isinstance(ts, str) and ts:
+                        ts = ts.encode("utf-8")
+                    effective_ts = (
+                        ts
+                        if (isinstance(ts, bytes) and ts)
+                        else (_SKIP_THOUGHT_SIGNATURE if tc_idx == 0 else None)
+                    )
+                    if effective_ts:
                         parts.append(
                             types.Part(
                                 function_call=types.FunctionCall(
                                     name=tc["name"], args=tc.get("arguments") or {}
                                 ),
-                                thought_signature=ts,
+                                thought_signature=effective_ts,
                             )
                         )
                     else:

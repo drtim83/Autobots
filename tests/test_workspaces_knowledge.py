@@ -672,3 +672,145 @@ async def test_mac_cleaner_scan_and_clean_guards(
         assert "brew cleanup -s" in clean_out
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_gemini_attaches_skip_thought_signature_on_local_fallback(tmp_home: Path, monkeypatch) -> None:
+    """When prior tool_calls lack a thought_signature (e.g. local llama.cpp Step 1),
+    Gemini fallback must attach skip_thought_signature_validator on the first call
+    while preserving genuine thought_signatures."""
+    from types import SimpleNamespace
+    from google import genai
+    from autobots.llm_router import _SKIP_THOUGHT_SIGNATURE
+
+    cfg_mgr = ConfigManager(tmp_home)
+    cfg_mgr.set_secrets({"GEMINI_API_KEY": "test-key"})
+    router = LLMRouter(cfg_mgr, LlamaManager(cfg_mgr))
+
+    captured_contents: list = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured_contents.append(contents)
+            return SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=SimpleNamespace(
+                            parts=[SimpleNamespace(text="Done", thought=False, function_call=None)]
+                        )
+                    )
+                ]
+            )
+
+    class FakeGenAIClient:
+        def __init__(self, api_key: str):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(genai, "Client", FakeGenAIClient)
+
+    messages = [
+        {"role": "system", "content": "You are Optimus."},
+        {"role": "user", "content": "List installed apps"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "tc_1", "name": "mac_list_apps", "arguments": {}, "thought_signature": None},
+                {"id": "tc_2", "name": "mac_ping", "arguments": {}, "thought_signature": None},
+            ],
+        },
+        {"role": "tool", "name": "mac_list_apps", "tool_call_id": "tc_1", "content": "Safari\nXcode"},
+        {"role": "tool", "name": "mac_ping", "tool_call_id": "tc_2", "content": "pong"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "tc_3", "name": "mac_disk", "arguments": {}, "thought_signature": b"real_sig"}
+            ],
+        },
+        {"role": "tool", "name": "mac_disk", "tool_call_id": "tc_3", "content": "100GB free"},
+    ]
+
+    resp = await router._call_gemini(messages, [], "gemini-3.5-flash-lite", [], 0.2)
+    assert resp.text == "Done"
+    assert len(captured_contents) == 1
+    sent = captured_contents[0]
+    model_turns = [c for c in sent if c.role == "model"]
+    assert len(model_turns) == 2
+
+    # First turn came from local llama.cpp -> first function_call gets skip validator, second stays None
+    first_parts = model_turns[0].parts
+    assert first_parts[0].function_call.name == "mac_list_apps"
+    assert first_parts[0].thought_signature == _SKIP_THOUGHT_SIGNATURE
+    assert first_parts[1].function_call.name == "mac_ping"
+    assert first_parts[1].thought_signature is None
+
+    # Second turn had a real Gemini signature -> preserved intact
+    second_parts = model_turns[1].parts
+    assert second_parts[0].function_call.name == "mac_disk"
+    assert second_parts[0].thought_signature == b"real_sig"
+
+
+@pytest.mark.asyncio
+async def test_local_trimmer_preserves_last_user_message_for_jinja(tmp_home: Path, monkeypatch) -> None:
+    """Oversized tool output must trim tool content rather than popping the trailing user message."""
+    import httpx
+
+    cfg_mgr = ConfigManager(tmp_home)
+    cfg_mgr.save_config({"llama_ctx_size": 2048})
+    router = LLMRouter(cfg_mgr, LlamaManager(cfg_mgr))
+
+    captured_payloads: list[dict] = []
+
+    class FakeResp:
+        status_code = 200
+        text = "ok"
+
+        def json(self):
+            return {
+                "model": "local-gguf",
+                "choices": [{"message": {"content": "Found apps."}}],
+                "usage": {},
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json):
+            captured_payloads.append(json)
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    huge_apps = "\n".join(f"Application_{i}.app" for i in range(1500))  # > 20k chars
+    messages = [
+        {"role": "system", "content": "You are Optimus."},
+        {"role": "user", "content": "Old question"},
+        {"role": "assistant", "content": "Old answer"},
+        {"role": "user", "content": "List all installed apps on my Mac"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "tc_1", "name": "mac_list_apps", "arguments": {}}],
+        },
+        {"role": "tool", "name": "mac_list_apps", "tool_call_id": "tc_1", "content": huge_apps},
+    ]
+
+    resp = await router._call_local(messages, [], 0.2)
+    assert resp.text == "Found apps."
+    assert len(captured_payloads) == 1
+    sent_msgs = captured_payloads[0]["messages"]
+    roles = [m["role"] for m in sent_msgs]
+    assert "user" in roles
+    assert any(m["role"] == "user" and "List all installed apps" in m["content"] for m in sent_msgs)
+    tool_msgs = [m for m in sent_msgs if m["role"] == "tool"]
+    assert len(tool_msgs) == 1
+    assert "...[trimmed for local context]" in tool_msgs[0]["content"]
+    assert len(tool_msgs[0]["content"]) < len(huge_apps)
