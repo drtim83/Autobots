@@ -72,6 +72,7 @@ export interface LocalModel {
   size_gb: number;
   is_embedding: boolean;
   source_dir: string;
+  relayed?: boolean;
 }
 
 export interface LlamaStatus {
@@ -79,6 +80,8 @@ export interface LlamaStatus {
   binary_path: string;
   running: boolean;
   managed_by_autobots: boolean;
+  relayed_from_mac?: boolean;
+  active_model_name?: string;
   healthy: boolean;
   pid: number | null;
   model_path: string;

@@ -202,10 +202,10 @@ export function ModelsPage({
           <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4">
             <div className="text-xs text-slate-400">llama-server Status</div>
             <div className={`text-lg font-bold mt-1 ${status.healthy ? 'text-emerald-400' : 'text-amber-400'}`}>
-              {status.healthy ? 'ONLINE' : 'STOPPED'}
+              {status.healthy ? (status.relayed_from_mac ? 'ONLINE (Mac Relay)' : 'ONLINE') : 'STOPPED'}
             </div>
-            <div className="text-[11px] font-mono text-slate-400 mt-1">
-              {status.host}:{status.port} {status.pid ? `· PID ${status.pid}` : ''}
+            <div className="text-[11px] font-mono text-slate-400 mt-1 truncate" title={status.active_model_name || ''}>
+              {status.host}:{status.port} {status.pid ? `· PID ${status.pid}` : status.active_model_name ? `· ${status.active_model_name}` : ''}
             </div>
           </div>
 
@@ -213,13 +213,15 @@ export function ModelsPage({
             <div className="text-xs text-slate-400 flex items-center gap-1">
               <Cpu className="w-3.5 h-3.5" /> llama-server RAM
             </div>
-            <div className="text-lg font-bold text-white mt-1">{status.process_ram_mb} MB</div>
+            <div className="text-lg font-bold text-white mt-1">
+              {status.relayed_from_mac ? 'Mac GPU (Relay)' : `${status.process_ram_mb} MB`}
+            </div>
             <div className="text-[11px] text-slate-400 mt-1">Concurrency guard: 1 local inference at a time</div>
           </div>
 
           <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4">
             <div className="text-xs text-slate-400 flex items-center gap-1">
-              <HardDrive className="w-3.5 h-3.5" /> System Unified Memory
+              <HardDrive className="w-3.5 h-3.5" /> {status.relayed_from_mac ? 'Host Memory (Cloud VM)' : 'System Unified Memory'}
             </div>
             <div className="text-lg font-bold text-white mt-1">
               {status.system_ram_available_gb} GB free / {status.system_ram_total_gb} GB
@@ -242,7 +244,7 @@ export function ModelsPage({
             >
               {models.map((m) => (
                 <option key={m.path} value={m.path}>
-                  {m.name} ({m.size_gb} GB) {m.is_embedding ? '[Embed]' : ''}
+                  {m.name} {m.relayed ? '' : `(${m.size_gb} GB)`} {m.is_embedding ? '[Embed]' : ''}
                 </option>
               ))}
             </select>

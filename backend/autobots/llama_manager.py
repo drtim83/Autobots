@@ -121,6 +121,23 @@ class LlamaManager:
             return False
         return False
 
+    async def get_running_model_name(self) -> str:
+        cfg = self.cfg_mgr.config
+        url = f"http://{cfg.llama_host}:{cfg.llama_port}/v1/models"
+        try:
+            async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
+                resp = await client.get(url)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    items = data.get("data") or []
+                    if items and isinstance(items[0], dict):
+                        raw_id = str(items[0].get("id") or "").strip()
+                        if raw_id:
+                            return Path(raw_id).name
+        except Exception:
+            pass
+        return ""
+
     async def status(self) -> dict[str, Any]:
         cfg = self.cfg_mgr.config
         vm = psutil.virtual_memory()
@@ -133,14 +150,20 @@ class LlamaManager:
             except Exception:
                 pass
         healthy = await self.is_healthy()
+        relayed = bool(healthy and not running)
+        active_name = await self.get_running_model_name() if relayed else ""
+        model_path = self._current_model or cfg.default_local_model or active_name
+        display_name = active_name or (Path(model_path).name if model_path else "")
         return {
             "binary_found": bool(self.find_binary()),
             "binary_path": self.find_binary(),
             "running": running or healthy,
             "managed_by_autobots": running,
+            "relayed_from_mac": relayed,
+            "active_model_name": display_name,
             "healthy": healthy,
             "pid": pid,
-            "model_path": self._current_model or cfg.default_local_model,
+            "model_path": model_path,
             "host": cfg.llama_host,
             "port": cfg.llama_port,
             "ctx_size": cfg.llama_ctx_size,

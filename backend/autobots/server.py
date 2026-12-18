@@ -492,8 +492,22 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
 
     @app.get("/api/llama/models")
     async def llama_models() -> dict[str, Any]:
+        models = rt.llama_mgr.list_local_models()
+        if not models and await rt.llama_mgr.is_healthy():
+            active_name = await rt.llama_mgr.get_running_model_name()
+            models = [
+                {
+                    "name": f"{active_name or 'Mac Local LLM'} [Mac Relay]",
+                    "path": active_name or "mac-relay",
+                    "size_mb": 0,
+                    "size_gb": 0,
+                    "is_embedding": False,
+                    "source_dir": "Mac Relay (SSH -R 8080)",
+                    "relayed": True,
+                }
+            ]
         return {
-            "models": rt.llama_mgr.list_local_models(),
+            "models": models,
             "downloads": rt.prereq_mgr._download_status,
         }
 
