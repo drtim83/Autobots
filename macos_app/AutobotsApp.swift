@@ -536,6 +536,7 @@ final class BackendManager: ObservableObject {
     @Published var statusMessage = "Starting Autobots backend..."
     private var process: Process?
     private var relayProcess: Process?
+    private var relayLlamaProcess: Process?
     private var relayActive = false
     private let nativeBridge = NativeMacBridge()
     let port = 8787
@@ -697,6 +698,75 @@ final class BackendManager: ObservableObject {
         return obj
     }
 
+    private func checkLocalLlamaHealth(port: Int) -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.5
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               let data = data,
+               let str = String(data: data, encoding: .utf8),
+               str.contains("ok") {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.0)
+        return ok
+    }
+
+    private func startRelayLlamaIfConfigured(autobotsHome: String) -> Int {
+        let fm = FileManager.default
+        let cfgPath = "\(autobotsHome)/config.json"
+        var cfg: [String: Any] = [:]
+        if let data = fm.contents(atPath: cfgPath),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            cfg = obj
+        }
+        let llamaPort = (cfg["llama_port"] as? Int) ?? 8080
+        let ctxSize = (cfg["llama_ctx_size"] as? Int) ?? 8192
+        let gpuLayers = (cfg["llama_gpu_layers"] as? Int) ?? 99
+        let modelPath = ((cfg["default_local_model"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let customBin = ((cfg["llama_binary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let binCandidates = [customBin, "/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"].filter { !$0.isEmpty }
+        guard let binary = binCandidates.first(where: { fm.isExecutableFile(atPath: $0) }),
+              !modelPath.isEmpty,
+              fm.fileExists(atPath: modelPath) else {
+            return llamaPort
+        }
+        if checkLocalLlamaHealth(port: llamaPort) {
+            return llamaPort
+        }
+
+        let logsDir = "\(autobotsHome)/logs"
+        try? fm.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+        let logPath = "\(logsDir)/llama-server.log"
+        fm.createFile(atPath: logPath, contents: nil)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: binary)
+        proc.arguments = [
+            "-m", modelPath,
+            "--host", "127.0.0.1",
+            "--port", "\(llamaPort)",
+            "-c", "\(ctxSize)",
+            "-ngl", "\(gpuLayers)",
+            "--jinja",
+        ]
+        if let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath)) {
+            proc.standardOutput = fh
+            proc.standardError = fh
+        }
+        if (try? proc.run()) != nil {
+            self.relayLlamaProcess = proc
+        }
+        return llamaPort
+    }
+
     func start() {
         stop()
         nativeBridge.start()
@@ -713,10 +783,11 @@ final class BackendManager: ObservableObject {
             let remotePort = (relayCfg["remote_port"] as? Int) ?? Int(nativeBridge.port)
             relayActive = true
             DispatchQueue.main.async {
-                self.statusMessage = "Connecting Mac Relay to Azure (\(vmHost))..."
+                self.statusMessage = "Connecting Mac Relay & Local LLM to Azure (\(vmHost))..."
             }
             DispatchQueue.global(qos: .userInitiated).async {
-                self.runRelayLoop(vmUser: vmUser, vmHost: vmHost, sshKey: sshKey, remotePort: remotePort)
+                let llamaPort = self.startRelayLlamaIfConfigured(autobotsHome: autobotsHome)
+                self.runRelayLoop(vmUser: vmUser, vmHost: vmHost, sshKey: sshKey, remotePort: remotePort, llamaPort: llamaPort)
             }
             return
         }
@@ -837,7 +908,7 @@ final class BackendManager: ObservableObject {
         }
     }
 
-    private func runRelayLoop(vmUser: String, vmHost: String, sshKey: String, remotePort: Int) {
+    private func runRelayLoop(vmUser: String, vmHost: String, sshKey: String, remotePort: Int, llamaPort: Int) {
         let logPath = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.autobots/relay_ssh.log"
         while relayActive {
             let startedAt = Date()
@@ -853,6 +924,7 @@ final class BackendManager: ObservableObject {
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-R", "127.0.0.1:\(remotePort):127.0.0.1:\(nativeBridge.port)",
+                "-R", "127.0.0.1:\(llamaPort):127.0.0.1:\(llamaPort)",
                 "-L", "127.0.0.1:\(self.port):127.0.0.1:\(self.port)",
                 "\(vmUser)@\(vmHost)",
             ]
@@ -931,6 +1003,11 @@ final class BackendManager: ObservableObject {
             rproc.waitUntilExit()
         }
         relayProcess = nil
+        if let lproc = relayLlamaProcess, lproc.isRunning {
+            lproc.terminate()
+            lproc.waitUntilExit()
+        }
+        relayLlamaProcess = nil
         nativeBridge.stop()
         if let proc = process, proc.isRunning {
             proc.terminate()
