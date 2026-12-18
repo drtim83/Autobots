@@ -662,6 +662,68 @@ class ToolRegistry:
                     "required": ["query"],
                 },
             },
+            {
+                "name": "mac_cleaner_scan",
+                "source": "curated",
+                "category": "macOS Control",
+                "risk_level": "safe",
+                "description": (
+                    "Read-only scan of the user's MacBook ~/Library folders (Caches, Application Support, "
+                    "Preferences, Saved State, Logs, HTTPStorages, WebKit, LaunchAgents, Containers) for "
+                    "orphaned leftovers from uninstalled apps, plus Homebrew cache/autoremove/doctor audit."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Optional app name or keyword filter (leave empty for top leftovers overall).",
+                        },
+                        "include_homebrew": {
+                            "type": "boolean",
+                            "description": "Include Homebrew cache/cleanup/autoremove/doctor audit (default true).",
+                        },
+                        "min_size_mb": {
+                            "type": "number",
+                            "description": "Minimum leftover size in MB when query is empty (default 1.0).",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Max leftover entries to return (default 25).",
+                        },
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "name": "mac_cleaner_clean",
+                "source": "curated",
+                "category": "macOS Control",
+                "risk_level": "requires_approval",
+                "description": (
+                    "Safely move approved leftover ~/Library paths to macOS Trash (recoverable, never rm -rf) "
+                    "and optionally run Homebrew cleanup -s and/or brew autoremove. ALWAYS requires explicit user approval."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Exact ~/Library leftover paths from mac_cleaner_scan to move to macOS Trash.",
+                        },
+                        "brew_cleanup": {
+                            "type": "boolean",
+                            "description": "Run 'brew cleanup -s' to clear old bottles and downloads (default false).",
+                        },
+                        "brew_autoremove": {
+                            "type": "boolean",
+                            "description": "Run 'brew autoremove' to remove unused orphaned Homebrew dependencies (default false).",
+                        },
+                    },
+                    "required": [],
+                },
+            },
         ]
 
     def load_custom_tools(self) -> list[dict[str, Any]]:
@@ -1408,6 +1470,133 @@ class ToolRegistry:
                 else "AUTOBOTS_FILE"
             )
             return f"Attached file ({resolved.stat().st_size} bytes): {resolved}\n[{marker}:{resolved}]"
+
+        if name == "mac_cleaner_scan":
+            bridge_url, bridge_token = self._native_bridge()
+            if not bridge_url or not bridge_token:
+                return (
+                    "Your MacBook relay is not connected right now, so I cannot run 'mac_cleaner_scan'. "
+                    "Keep Autobots.app open on your MacBook and try again."
+                )
+            req_body = {
+                "query": str(args.get("query") or "").strip(),
+                "include_homebrew": True if args.get("include_homebrew") is None else bool(args.get("include_homebrew")),
+                "min_size_mb": float(args.get("min_size_mb") if args.get("min_size_mb") is not None else 1.0),
+                "limit": max(5, min(int(args.get("limit") or 25), 80)),
+            }
+            try:
+                async with httpx.AsyncClient(trust_env=False, timeout=75.0) as client:
+                    resp = await client.post(
+                        f"{bridge_url}/cleaner/scan",
+                        headers={"X-Autobots-Token": bridge_token},
+                        json=req_body,
+                    )
+                payload = resp.json() if resp.content else {}
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
+                return (
+                    "Your MacBook relay is currently offline, asleep, or timed out while scanning. "
+                    "Wake your MacBook with Autobots.app open and try again."
+                )
+            if resp.status_code != 200 or not payload.get("ok"):
+                return f"mac_cleaner_scan failed (HTTP {resp.status_code}): {payload.get('error') or resp.text[:300]}"
+
+            lines = [
+                f"Mac Storage & Homebrew Audit:",
+                f"- Free Disk on /: {payload.get('disk_free_gb', 0)} GB | Current Trash: {payload.get('trash_mb', 0)} MB",
+                f"- Orphaned Leftover Candidates Found: {payload.get('leftover_count', 0)} (~{payload.get('total_leftover_mb', 0)} MB total)",
+            ]
+            leftovers = payload.get("leftovers") or []
+            if leftovers:
+                lines.append("\nTop Orphaned App Leftovers:")
+                for i, item in enumerate(leftovers, 1):
+                    lines.append(
+                        f"{i}. [{item.get('category')}] {item.get('size_mb')} MB — {item.get('path')} ({item.get('reason', 'no matching installed app')})"
+                    )
+            else:
+                lines.append("\nNo orphaned ~/Library leftovers matched your filter.")
+
+            brew = payload.get("homebrew") or {}
+            if brew.get("installed"):
+                lines.append("\nHomebrew Audit:")
+                lines.append(f"- Cache Path: {brew.get('cache_path', '')} ({brew.get('cache_mb', 0)} MB)")
+                if brew.get("cleanup_dry_run"):
+                    lines.append(f"- brew cleanup --dry-run:\n{str(brew['cleanup_dry_run'])[:900]}")
+                if brew.get("autoremove_dry_run"):
+                    lines.append(f"- brew autoremove --dry-run:\n{str(brew['autoremove_dry_run'])[:600]}")
+                if brew.get("doctor"):
+                    lines.append(f"- brew doctor ({'OK' if brew.get('doctor_ok') else 'warnings'}):\n{str(brew['doctor'])[:700]}")
+            elif req_body["include_homebrew"]:
+                lines.append("\nHomebrew: Not installed or not found on this Mac.")
+            return "\n".join(lines)
+
+        if name == "mac_cleaner_clean":
+            raw_paths = [str(p).strip() for p in (args.get("paths") or []) if str(p).strip()]
+            brew_cleanup = bool(args.get("brew_cleanup"))
+            brew_autoremove = bool(args.get("brew_autoremove"))
+            if not raw_paths and not brew_cleanup and not brew_autoremove:
+                return "Specify at least one 'paths' item or set 'brew_cleanup=true' / 'brew_autoremove=true'."
+
+            for p in raw_paths:
+                low = p.lower()
+                if ".." in p or "/system/" in low or low.startswith("/applications") or "/.ssh" in low or "/.oci" in low or "/.autobots" in low or "/.gemini" in low:
+                    raise PermissionError(f"Refused protected or unsafe cleaner path: {p}")
+                if "/library/" not in low:
+                    raise PermissionError(f"Cleaner only operates inside user ~/Library leftover folders: {p}")
+
+            bridge_url, bridge_token = self._native_bridge()
+            if not bridge_url or not bridge_token:
+                return (
+                    "Your MacBook relay is not connected right now, so I cannot run 'mac_cleaner_clean'. "
+                    "Keep Autobots.app open on your MacBook and try again."
+                )
+
+            summary_parts = []
+            if raw_paths:
+                summary_parts.append(f"Move {len(raw_paths)} ~/Library item(s) to macOS Trash")
+            if brew_cleanup:
+                summary_parts.append("run 'brew cleanup -s'")
+            if brew_autoremove:
+                summary_parts.append("run 'brew autoremove'")
+            ok = await self.approval_mgr.request_approval(
+                ctx.bot_id,
+                ctx.session_id,
+                "mac_cleaner_clean",
+                {"paths": raw_paths, "brew_cleanup": brew_cleanup, "brew_autoremove": brew_autoremove},
+                "Mac Cleaner: " + " + ".join(summary_parts),
+            )
+            if not ok:
+                raise PermissionError("User denied mac_cleaner_clean.")
+
+            try:
+                async with httpx.AsyncClient(trust_env=False, timeout=90.0) as client:
+                    resp = await client.post(
+                        f"{bridge_url}/cleaner/clean",
+                        headers={"X-Autobots-Token": bridge_token},
+                        json={"paths": raw_paths, "brew_cleanup": brew_cleanup, "brew_autoremove": brew_autoremove},
+                    )
+                payload = resp.json() if resp.content else {}
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
+                return (
+                    "Your MacBook relay is currently offline or timed out while cleaning. "
+                    "Wake your MacBook with Autobots.app open and try again."
+                )
+            if resp.status_code != 200 or not payload.get("ok"):
+                return f"mac_cleaner_clean failed (HTTP {resp.status_code}): {payload.get('error') or resp.text[:300]}"
+
+            trashed = payload.get("trashed") or []
+            skipped = payload.get("skipped") or []
+            lines = [f"Mac Cleaner Completed (~{payload.get('freed_mb_estimate', 0)} MB moved to macOS Trash):"]
+            if trashed:
+                lines.append("Moved to Trash (recoverable):")
+                for t in trashed:
+                    lines.append(f"  ✓ {t.get('size_mb')} MB — {t.get('path')}")
+            if skipped:
+                lines.append("Skipped:")
+                for s in skipped:
+                    lines.append(f"  • {s.get('path')} ({s.get('reason')})")
+            if payload.get("brew_output"):
+                lines.append(f"\nHomebrew Results:\n{payload['brew_output']}")
+            return "\n".join(lines)
 
         if name == "gmail_check":
             qkind = str(args.get("query_kind") or "recruiter").strip().lower()

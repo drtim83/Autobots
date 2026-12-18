@@ -529,3 +529,146 @@ async def test_swarm_notifies_telegram_on_start_and_finish_from_web(
         assert "Final swarm deliverable ready." in sent[1][0]
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_mac_cleaner_scan_and_clean_guards(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    cfg = ConfigManager(tmp_home)
+    cfg.save_config({"native_mac_bridge_url": "http://127.0.0.1:8788"})
+    monkeypatch.setenv("AUTOBOTS_NATIVE_BRIDGE_URL", "http://127.0.0.1:8788")
+    monkeypatch.setenv("AUTOBOTS_NATIVE_BRIDGE_TOKEN", "tok_test_123")
+
+    db = Database(tmp_home / "cleaner.db")
+    await db.connect()
+    try:
+        ws_hub = WSHub()
+        approvals = ApprovalManager(db, ws_hub)
+        reg = ToolRegistry(
+            cfg,
+            db,
+            MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))),
+            approvals,
+        )
+        ctx = ToolExecutionContext(bot_id="wreckgar", session_id="s_cln", sandbox_dir=tmp_home)
+
+        calls: list[tuple[str, dict]] = []
+
+        class FakeResp:
+            def __init__(self, status_code: int, data: dict) -> None:
+                self.status_code = status_code
+                self._data = data
+                self.content = b"{}"
+                self.text = "{}"
+
+            def json(self):
+                return self._data
+
+        class FakeAsyncClient:
+            def __init__(self, **_kw) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def post(self, url: str, headers=None, json=None):
+                calls.append((url, json or {}))
+                if url.endswith("/cleaner/scan"):
+                    return FakeResp(
+                        200,
+                        {
+                            "ok": True,
+                            "disk_free_gb": 48.5,
+                            "trash_mb": 120.0,
+                            "leftover_count": 1,
+                            "total_leftover_mb": 250.4,
+                            "leftovers": [
+                                {
+                                    "category": "Application Support",
+                                    "name": "OldRemovedApp",
+                                    "path": "/Users/demo/Library/Application Support/OldRemovedApp",
+                                    "size_mb": 250.4,
+                                    "reason": "No matching installed app found",
+                                }
+                            ],
+                            "homebrew": {
+                                "installed": True,
+                                "cache_path": "/Users/demo/Library/Caches/Homebrew",
+                                "cache_mb": 85.2,
+                                "cleanup_dry_run": "Would remove: foo.tar.gz (85.2 MB)",
+                                "autoremove_dry_run": "Would autoremove: libold",
+                                "doctor": "Your system is ready to brew.",
+                                "doctor_ok": True,
+                            },
+                        },
+                    )
+                return FakeResp(
+                    200,
+                    {
+                        "ok": True,
+                        "trashed": [
+                            {
+                                "path": "/Users/demo/Library/Application Support/OldRemovedApp",
+                                "size_mb": 250.4,
+                            }
+                        ],
+                        "skipped": [],
+                        "freed_mb_estimate": 250.4,
+                        "brew_output": "brew cleanup -s (exit 0):\nRemoved 85.2 MB",
+                    },
+                )
+
+        monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+        status, scan_out = await reg.execute("mac_cleaner_scan", {}, ctx)
+        assert status == "ok"
+        assert "OldRemovedApp" in scan_out
+        assert "250.4 MB" in scan_out
+        assert "Homebrew Audit" in scan_out
+        assert "Your system is ready to brew." in scan_out
+
+        # Unsafe paths must be rejected BEFORE any approval or bridge call
+        s_bad, bad_out = await reg.execute("mac_cleaner_clean", {"paths": ["/System/Library/Core"]}, ctx)
+        assert s_bad == "denied"
+        assert "protected" in bad_out.lower() or "refused" in bad_out.lower()
+
+        s_ssh, _ = await reg.execute("mac_cleaner_clean", {"paths": ["/Users/demo/.ssh/id_rsa"]}, ctx)
+        assert s_ssh == "denied"
+
+        # Denied approval does NOT call /cleaner/clean
+        async def deny_once(*_a, **_kw):
+            return False
+
+        approvals.request_approval = deny_once  # type: ignore[method-assign]
+        s_den, _ = await reg.execute(
+            "mac_cleaner_clean",
+            {"paths": ["/Users/demo/Library/Application Support/OldRemovedApp"]},
+            ctx,
+        )
+        assert s_den == "denied"
+        assert all(not u.endswith("/cleaner/clean") for u, _ in calls)
+
+        # Approved call moves to Trash + runs brew_cleanup cleanly
+        async def approve_once(*_a, **_kw):
+            return True
+
+        approvals.request_approval = approve_once  # type: ignore[method-assign]
+        s_ok, clean_out = await reg.execute(
+            "mac_cleaner_clean",
+            {
+                "paths": ["/Users/demo/Library/Application Support/OldRemovedApp"],
+                "brew_cleanup": True,
+            },
+            ctx,
+        )
+        assert s_ok == "ok"
+        assert "Moved to Trash (recoverable)" in clean_out
+        assert "brew cleanup -s" in clean_out
+    finally:
+        await db.close()

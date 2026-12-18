@@ -397,9 +397,387 @@ final class NativeMacBridge {
                 ]
             )
 
+        case ("POST", "/cleaner/scan"):
+            let obj = ((try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any]) ?? [:]
+            let query = (obj["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let includeBrew = (obj["include_homebrew"] as? Bool) ?? true
+            let minSizeMb = (obj["min_size_mb"] as? Double) ?? 1.0
+            let limit = max(5, min((obj["limit"] as? Int) ?? 30, 80))
+            let result = cleanerScanPayload(
+                query: query,
+                includeHomebrew: includeBrew,
+                minSizeMB: minSizeMb,
+                limit: limit
+            )
+            sendJSON(clientFD, status: 200, reason: "OK", payload: result)
+
+        case ("POST", "/cleaner/clean"):
+            guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                sendJSON(clientFD, status: 400, reason: "Bad Request", payload: ["ok": false, "error": "invalid_json"])
+                return
+            }
+            let rawPaths = (obj["paths"] as? [String]) ?? []
+            let brewCleanup = (obj["brew_cleanup"] as? Bool) ?? false
+            let brewAutoremove = (obj["brew_autoremove"] as? Bool) ?? false
+            let result = cleanerCleanPayload(
+                paths: rawPaths,
+                brewCleanup: brewCleanup,
+                brewAutoremove: brewAutoremove
+            )
+            sendJSON(clientFD, status: 200, reason: "OK", payload: result)
+
         default:
             sendJSON(clientFD, status: 404, reason: "Not Found", payload: ["ok": false, "error": "not_found"])
         }
+    }
+
+    private func cleanerAllowedRoots() -> [(category: String, path: String)] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            ("Application Support", "\(home)/Library/Application Support"),
+            ("Caches", "\(home)/Library/Caches"),
+            ("Preferences", "\(home)/Library/Preferences"),
+            ("Saved State", "\(home)/Library/Saved Application State"),
+            ("Logs", "\(home)/Library/Logs"),
+            ("HTTPStorages", "\(home)/Library/HTTPStorages"),
+            ("WebKit", "\(home)/Library/WebKit"),
+            ("LaunchAgents", "\(home)/Library/LaunchAgents"),
+            ("Containers", "\(home)/Library/Containers"),
+        ]
+    }
+
+    private func normalizeToken(_ raw: String) -> String {
+        let scalars = raw.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    private func installedAppSignals() -> (names: [String], bundleIds: Set<String>, tokens: Set<String>) {
+        var names: [String] = []
+        var bundleIds = Set<String>()
+        var tokens = Set<String>()
+        for app in installedMacApps() {
+            names.append(app.name.lowercased())
+            let norm = normalizeToken(app.name)
+            if norm.count >= 3 { tokens.insert(norm) }
+            for word in app.name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+                if word.count >= 4 { tokens.insert(String(word)) }
+            }
+            let plistPath = (app.path as NSString).appendingPathComponent("Contents/Info.plist")
+            if let dict = NSDictionary(contentsOfFile: plistPath),
+               let bid = (dict["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !bid.isEmpty {
+                let low = bid.lowercased()
+                bundleIds.insert(low)
+                if let last = low.split(separator: ".").last, last.count >= 4 {
+                    tokens.insert(String(last))
+                }
+            }
+        }
+        return (names, bundleIds, tokens)
+    }
+
+    private func isProtectedCleanerEntry(_ entryName: String) -> Bool {
+        let low = entryName.lowercased()
+        let protectedPrefixes = [
+            "com.apple.",
+            "apple",
+            "icloud",
+            "cloudkit",
+            "mobileasset",
+            "callhistory",
+            "com.drtim83.",
+            "autobots",
+            ".ds_store",
+            ".localized",
+        ]
+        if protectedPrefixes.contains(where: { low.hasPrefix($0) }) {
+            return true
+        }
+        let protectedKeywords = [
+            "addressbook",
+            "calendars",
+            "contacts",
+            "knowledge",
+            "dock",
+            "finder",
+            "safari",
+            "mail",
+            "messages",
+            "photos",
+            "antigravity",
+            "google",
+            "chrome",
+            "chromium",
+            "microsoft",
+            "homebrew",
+            "openssh",
+            "keychains",
+            "uv",
+            "python",
+            "node",
+            "npm",
+            "zsh",
+            "bash",
+            "git",
+            "cursor",
+            "vscode",
+            "visual studio code",
+            "docker",
+            "crashreporter",
+            "diagnosticreports",
+            "familycircled",
+            "geoservices",
+            "passkit",
+            "siri",
+            "spotlight",
+            "translocation",
+        ]
+        for kw in protectedKeywords {
+            if low == kw || low.contains(".\(kw)") || low.contains("\(kw).") || low.hasPrefix("\(kw)-") || low.hasPrefix("\(kw)_") || low.contains(" \(kw)") || low.hasPrefix("\(kw) ") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func matchesInstalledApp(_ entryName: String, signals: (names: [String], bundleIds: Set<String>, tokens: Set<String>)) -> Bool {
+        let low = entryName.lowercased()
+        for bid in signals.bundleIds {
+            if low == bid || low.hasPrefix("\(bid).") || low.hasPrefix("\(bid)-") || low.hasSuffix(".\(bid).plist") {
+                return true
+            }
+        }
+        let normEntry = normalizeToken(entryName)
+        if normEntry.count >= 4 {
+            for tok in signals.tokens where tok.count >= 4 {
+                if normEntry == tok || normEntry.contains(tok) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func entrySizeBytes(atPath path: String) -> Int64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            let attrs = try? fm.attributesOfItem(atPath: path)
+            return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        let url = URL(fileURLWithPath: path)
+        guard let en = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey],
+            options: []
+        ) else { return 0 }
+        var total: Int64 = 0
+        var scanned = 0
+        for case let itemURL as URL in en {
+            scanned += 1
+            if scanned > 35000 { break }
+            guard let vals = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]) else {
+                continue
+            }
+            if vals.isSymbolicLink == true {
+                en.skipDescendants()
+                continue
+            }
+            if vals.isRegularFile == true {
+                let sz = vals.totalFileAllocatedSize ?? vals.fileSize ?? 0
+                total += Int64(sz)
+            }
+        }
+        return total
+    }
+
+    private func findBrewBinary() -> String? {
+        for cand in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
+            if FileManager.default.isExecutableFile(atPath: cand) {
+                return cand
+            }
+        }
+        return nil
+    }
+
+    private func runShellCmd(_ execPath: String, args: [String]) -> (code: Int32, out: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: execPath)
+        proc.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(home)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+        env["HOMEBREW_NO_ANALYTICS"] = "1"
+        proc.environment = env
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let txt = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (proc.terminationStatus, txt)
+    }
+
+    private func cleanerScanPayload(query: String, includeHomebrew: Bool, minSizeMB: Double, limit: Int) -> [String: Any] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let signals = installedAppSignals()
+        let qLower = query.lowercased()
+        let effectiveMinBytes: Int64 = qLower.isEmpty ? Int64(max(0.0, minSizeMB) * 1024 * 1024) : 0
+
+        var candidates: [[String: Any]] = []
+        var candidateBytesTotal: Int64 = 0
+
+        for root in cleanerAllowedRoots() {
+            guard let items = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
+            for item in items {
+                if item == ".DS_Store" { continue }
+                let low = item.lowercased()
+                if isProtectedCleanerEntry(low) { continue }
+                if matchesInstalledApp(low, signals: signals) { continue }
+
+                let fullPath = (root.path as NSString).appendingPathComponent(item)
+                if !qLower.isEmpty && !low.contains(qLower) && !fullPath.lowercased().contains(qLower) {
+                    continue
+                }
+                let bytes = entrySizeBytes(atPath: fullPath)
+                if bytes < effectiveMinBytes { continue }
+                candidateBytesTotal += bytes
+                let mb = Double(bytes) / (1024.0 * 1024.0)
+                candidates.append([
+                    "category": root.category,
+                    "name": item,
+                    "path": fullPath,
+                    "size_bytes": bytes,
+                    "size_mb": (mb * 10.0).rounded() / 10.0,
+                    "reason": "No matching installed app found",
+                ])
+            }
+        }
+
+        candidates.sort {
+            (($0["size_bytes"] as? Int64) ?? 0) > (($1["size_bytes"] as? Int64) ?? 0)
+        }
+        let limited = Array(candidates.prefix(limit))
+
+        let trashBytes = entrySizeBytes(atPath: "\(home)/.Trash")
+        let trashMB = ((Double(trashBytes) / (1024.0 * 1024.0)) * 10.0).rounded() / 10.0
+        var diskFreeGB = 0.0
+        if let attrs = try? fm.attributesOfFileSystem(forPath: "/"),
+           let freeNum = attrs[.systemFreeSize] as? NSNumber {
+            diskFreeGB = ((freeNum.doubleValue / (1024.0 * 1024.0 * 1024.0)) * 10.0).rounded() / 10.0
+        }
+
+        var brewInfo: [String: Any] = ["installed": false]
+        if includeHomebrew, let brew = findBrewBinary() {
+            let cacheRes = runShellCmd(brew, args: ["--cache"])
+            let cachePath = cacheRes.out.components(separatedBy: .newlines).first ?? ""
+            let cacheBytes = cachePath.isEmpty ? 0 : entrySizeBytes(atPath: cachePath)
+            let cacheMB = ((Double(cacheBytes) / (1024.0 * 1024.0)) * 10.0).rounded() / 10.0
+            let cleanDry = runShellCmd(brew, args: ["cleanup", "--dry-run"])
+            let autoDry = runShellCmd(brew, args: ["autoremove", "--dry-run"])
+            let docRes = runShellCmd(brew, args: ["doctor"])
+            brewInfo = [
+                "installed": true,
+                "binary": brew,
+                "cache_path": cachePath,
+                "cache_mb": cacheMB,
+                "cleanup_dry_run": String(cleanDry.out.prefix(1500)),
+                "autoremove_dry_run": String(autoDry.out.prefix(1000)),
+                "doctor": String(docRes.out.prefix(1200)),
+                "doctor_ok": docRes.code == 0,
+            ]
+        }
+
+        let totalMB = ((Double(candidateBytesTotal) / (1024.0 * 1024.0)) * 10.0).rounded() / 10.0
+        return [
+            "ok": true,
+            "disk_free_gb": diskFreeGB,
+            "trash_mb": trashMB,
+            "leftover_count": candidates.count,
+            "total_leftover_mb": totalMB,
+            "leftovers": limited,
+            "homebrew": brewInfo,
+        ]
+    }
+
+    private func isSafeCleanerTarget(_ rawPath: String) -> (ok: Bool, resolved: String, reason: String) {
+        let fm = FileManager.default
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.contains("..") {
+            return (false, trimmed, "Empty or invalid path traversal")
+        }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let resolvedURL = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL
+        let resolved = resolvedURL.path
+        let baseName = resolvedURL.lastPathComponent
+        if isProtectedCleanerEntry(baseName) || resolved.contains("/.ssh/") || resolved.contains("/.oci/") || resolved.contains("/.autobots/") || resolved.contains("/.gemini/") {
+            return (false, resolved, "Protected system/app path")
+        }
+        for root in cleanerAllowedRoots() {
+            let rootResolved = URL(fileURLWithPath: root.path).resolvingSymlinksInPath().standardizedFileURL.path
+            if resolved.hasPrefix(rootResolved + "/") && resolved.count > rootResolved.count + 1 {
+                if !fm.fileExists(atPath: resolved) {
+                    return (false, resolved, "Path does not exist")
+                }
+                return (true, resolved, "ok")
+            }
+        }
+        return (false, resolved, "Outside allowed ~/Library cleaner directories")
+    }
+
+    private func cleanerCleanPayload(paths: [String], brewCleanup: Bool, brewAutoremove: Bool) -> [String: Any] {
+        let fm = FileManager.default
+        var trashed: [[String: Any]] = []
+        var skipped: [[String: Any]] = []
+        var freedBytes: Int64 = 0
+
+        for raw in paths {
+            let check = isSafeCleanerTarget(raw)
+            if !check.ok {
+                skipped.append(["path": raw, "reason": check.reason])
+                continue
+            }
+            let sz = entrySizeBytes(atPath: check.resolved)
+            do {
+                try fm.trashItem(at: URL(fileURLWithPath: check.resolved), resultingItemURL: nil)
+                freedBytes += sz
+                let mb = ((Double(sz) / (1024.0 * 1024.0)) * 10.0).rounded() / 10.0
+                trashed.append(["path": check.resolved, "size_mb": mb])
+            } catch {
+                skipped.append(["path": check.resolved, "reason": error.localizedDescription])
+            }
+        }
+
+        var brewParts: [String] = []
+        if let brew = findBrewBinary() {
+            if brewAutoremove {
+                let res = runShellCmd(brew, args: ["autoremove"])
+                brewParts.append("brew autoremove (exit \(res.code)):\n\(String(res.out.prefix(1200)))")
+            }
+            if brewCleanup {
+                let res = runShellCmd(brew, args: ["cleanup", "-s"])
+                brewParts.append("brew cleanup -s (exit \(res.code)):\n\(String(res.out.prefix(1200)))")
+            }
+        } else if brewCleanup || brewAutoremove {
+            brewParts.append("Homebrew binary not found.")
+        }
+
+        let freedMB = ((Double(freedBytes) / (1024.0 * 1024.0)) * 10.0).rounded() / 10.0
+        return [
+            "ok": true,
+            "trashed": trashed,
+            "skipped": skipped,
+            "freed_mb_estimate": freedMB,
+            "brew_output": brewParts.joined(separator: "\n\n"),
+        ]
     }
 
     private func installedMacApps() -> [(name: String, path: String)] {
