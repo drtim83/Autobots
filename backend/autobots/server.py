@@ -306,6 +306,7 @@ class AutobotsRuntime:
         self.swarm = SwarmOrchestrator(
             self.db, self.bots, self.runner, self.router, self.ws_hub
         )
+        self.workspaces.swarm = self.swarm
         self.scheduler = ProactiveScheduler(
             self.db,
             self.bots,

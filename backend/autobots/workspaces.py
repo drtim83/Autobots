@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections import deque
@@ -57,6 +58,66 @@ class WorkspaceManager:
         self.runner = runner
         self.knowledge = knowledge
         self.ws_hub = ws_hub
+        self.swarm: Any = None  # wired by server after SwarmOrchestrator is created
+
+    async def _maybe_launch_command(self, thread_id: str, content: str) -> dict[str, Any] | None:
+        """Route deterministic commands (job hunt, kb, briefing, prep, ...) to local Swarms, like Live Console/Telegram."""
+        if self.swarm is None:
+            return None
+        from .swarm import LOCAL_SWARM_META, is_job_hunt_trigger, match_local_swarm_trigger
+
+        stripped = re.sub(r"^\s*@[a-zA-Z0-9_-]+\s+", "", content).strip()
+        if is_job_hunt_trigger(stripped):
+            run = await self.swarm.start_job_hunt_swarm(goal=stripped, source_channel="web")
+            bot_id, title, emoji = "job-hunter", "Job Hunt Swarm", "\U0001f3af"
+        else:
+            match = match_local_swarm_trigger(content)
+            if not match:
+                return None
+            kind, arg = match
+            meta = LOCAL_SWARM_META[kind]
+            run = await self.swarm.start_local_swarm(kind=kind, arg=arg, source_channel="web")
+            bot_id, title, emoji = meta["bot"], meta["title"], meta["emoji"]
+            title = f"{title} — `{kind}{(': ' + arg) if arg else ''}`"
+        sender = bot_id if self.bots.get_bot(bot_id) else "optimus"
+        ack = await self._insert_message(
+            thread_id=thread_id,
+            sender_type="bot",
+            sender_bot_id=sender,
+            content=(
+                f"{emoji} **{title}** started (`{run['id']}`).\n"
+                "Running deterministically (no LLM guessing). I'll post the result here when it finishes — "
+                "live progress is in the **Swarm** tab."
+            ),
+            model_used="local:command-router",
+        )
+        asyncio.create_task(self._post_swarm_result(thread_id, run["id"], sender))
+        return ack
+
+    async def _post_swarm_result(self, thread_id: str, run_id: str, sender: str) -> None:
+        for _ in range(720):  # up to ~60 min
+            await asyncio.sleep(5)
+            try:
+                run = await self.swarm.get_run(run_id)
+            except Exception:
+                run = None
+            if not run:
+                continue
+            status = str(run.get("status") or "")
+            if status in ("completed", "failed", "stopped", "cancelled", "error"):
+                summary = str(run.get("final_summary") or "").strip() or f"Swarm `{run_id}` finished with status `{status}`."
+                prefix = "✅" if status == "completed" else "⚠️"
+                try:
+                    await self._insert_message(
+                        thread_id=thread_id,
+                        sender_type="bot",
+                        sender_bot_id=sender,
+                        content=f"{prefix} Swarm `{run_id}` {status}.\n\n{summary}",
+                        model_used="local:command-router",
+                    )
+                except Exception:
+                    pass
+                return
 
     async def ensure_default_workspaces(self) -> None:
         existing = await self.db.fetchall("SELECT id FROM workspaces LIMIT 1")
@@ -410,6 +471,15 @@ class WorkspaceManager:
                     "UPDATE workspace_threads SET title = ? WHERE id = ?",
                     (clean_title, thread_id),
                 )
+
+        cmd_ack = await self._maybe_launch_command(thread_id, clean_content)
+        if cmd_ack is not None:
+            await self.db.execute(
+                "UPDATE workspace_threads SET updated_at = ? WHERE id = ?",
+                (utc_now(), thread_id),
+            )
+            updated_thr = await self.db.fetchone("SELECT * FROM workspace_threads WHERE id = ?", (thread_id,))
+            return {"user_message": user_msg, "replies": [cmd_ack], "thread": updated_thr}
 
         roster_lines = []
         for bid in ws.get("bot_ids") or []:

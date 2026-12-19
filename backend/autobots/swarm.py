@@ -108,6 +108,18 @@ def match_local_swarm_trigger(text: str) -> tuple[str, str] | None:
             if arg:
                 return ("review", arg)
 
+    # Plain-English Knowledge Base requests (e.g. "index all the documents in my mac downloads folder")
+    if re.match(
+        r"^(please\s+|can you\s+|pls\s+)?(re-?)?(index|ingest|learn|embed|scan)\s+(all\s+)?(of\s+)?(the\s+)?(my\s+)?"
+        r"(documents?|docs|files|pdfs?|papers)?\s*(in|from|on)?\s*(the\s+)?(my\s+)?(mac\s+|macbook\s+)?downloads?(\s+folder)?$",
+        low,
+    ):
+        verb = "reindex" if re.search(r"\bre-?(index|ingest|learn|embed|scan)", low) else "index"
+        return ("kb", f"{verb} downloads")
+    m_ask = re.match(r"^(ask|search)\s+(my\s+)?(kb|knowledge base|documents|docs)\s*[:,-]?\s+(.+)$", raw, re.I)
+    if m_ask:
+        return ("kb", f"ask {m_ask.group(4).strip()}")
+
     if low in ("kb list", "/kb list", "kb"):
         return ("kb", "list")
     for prefix in ("kb ", "/kb "):
@@ -1147,6 +1159,12 @@ Goal: {goal}"""
                     _, summary = await self.runner.tools.execute("local_kb", {"action": "index", "query": target}, ctx)
                     model_used = "nomic-embed-text-v1.5"
                     await self._finish_stage_task(run_id, t1, coord_bot, f"KB Index ({target})", "completed", summary, model_used)
+                elif klow.startswith("reindex "):
+                    target = karg[8:].strip()
+                    t1 = await self._create_stage_task(run_id, coord_bot, f"KB Re-index ({target})", "Refresh & re-embed documents with Nomic Embed Text v1.5.")
+                    _, summary = await self.runner.tools.execute("local_kb", {"action": "reindex", "query": target}, ctx)
+                    model_used = "nomic-embed-text-v1.5"
+                    await self._finish_stage_task(run_id, t1, coord_bot, f"KB Re-index ({target})", "completed", summary, model_used)
                 elif klow.startswith(("remove ", "delete ")):
                     target = karg.split(None, 1)[1].strip()
                     t1 = await self._create_stage_task(run_id, coord_bot, f"KB Delete ({target})", "Remove document from knowledge_base.db.")

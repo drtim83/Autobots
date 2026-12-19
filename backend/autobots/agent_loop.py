@@ -105,7 +105,9 @@ class AgentRunner:
                 "permission), DO NOT call the same tool again — stop immediately and explain the exact issue to the user."
                 " To send a prompt or command to Antigravity or type into any non-shell Mac app, ALWAYS call mac_type_in_app(app_name='Antigravity', text='...', press_enter=True) — NEVER use mac_applescript."
                 " NEVER use mac_type_in_app on Terminal, iTerm, shells, Finder, Script Editor, or Automator, and NEVER paste shell/deletion commands into any app."
-                " For Mac storage scans, orphaned ~/Library leftovers, or Homebrew audits/cleanups, ALWAYS delegate to @wreckgar (which uses mac_cleaner_scan and approval-gated Trash-based mac_cleaner_clean) — never run rm or find -exec rm."
+                " Mac storage cleanups are DISABLED: never run rm or find -exec rm, and never delegate to @wreckgar; tell the user cleanups must be done manually."
+                " To index, ingest, or learn documents (including the whole Mac ~/Downloads folder), call local_kb(action='index', query='downloads' | '<filename>') and answer questions with local_kb(action='search')."
+                " This server is a cloud VM: NEVER use shell_exec, file_search, or pdf_triage on /Users or ~/Downloads — the Mac is reached only through Mac tools and local_kb."
             )
 
         if channel == "telegram":
