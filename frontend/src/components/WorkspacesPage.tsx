@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRightLeft,
   AtSign,
   BookOpen,
   Check,
+  Cpu,
   Edit3,
   FileText,
   Folder,
   FolderPlus,
   MessageSquarePlus,
+  Mic,
+  MicOff,
   Paperclip,
   Pin,
   Plus,
@@ -21,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 import type {
   ApprovalItem,
   Bot,
@@ -45,11 +49,36 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Composer + @mention autocomplete
+  // Composer + @mention autocomplete + model override + voice
   const [input, setInput] = useState('');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [policyOverride, setPolicyOverride] = useState<'' | 'local' | 'flash' | 'pro'>(() => {
+    try {
+      const saved = window.localStorage.getItem('autobots_ws_policy_override');
+      return saved === 'local' || saved === 'flash' || saved === 'pro' ? saved : '';
+    } catch {
+      return '';
+    }
+  });
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const handlePolicyChange = (val: '' | 'local' | 'flash' | 'pro') => {
+    setPolicyOverride(val);
+    try {
+      window.localStorage.setItem('autobots_ws_policy_override', val);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const appendVoice = useCallback((text: string) => {
+    setInput((prev) => {
+      if (!prev) return text;
+      return /\s$/.test(prev) ? `${prev}${text}` : `${prev} ${text}`;
+    });
+  }, []);
+  const voice = useVoiceInput({ onFinalTranscript: appendVoice });
 
   // Create Workspace / Folder / Edit Brief drawers
   const [showNewWs, setShowNewWs] = useState(false);
@@ -331,6 +360,7 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
   }, [mentionQuery, bots, currentWs]);
 
   const handleSend = async () => {
+    if (voice.listening) voice.stop();
     const text = input.trim();
     if (!text || !selectedThreadId || sending) return;
     setErrorMsg('');
@@ -338,7 +368,7 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
     setMentionQuery(null);
     setSending(true);
     try {
-      await api.sendThreadMessage(selectedThreadId, text);
+      await api.sendThreadMessage(selectedThreadId, text, policyOverride || undefined);
       const [msgRes] = await Promise.all([
         api.listThreadMessages(selectedThreadId),
         loadAll(true, true),
@@ -992,6 +1022,75 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
             </div>
           )}
 
+          {/* Model Switcher + @wheeljack Shortcut Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-1 flex-wrap">
+              <span className="text-[10px] uppercase tracking-wider text-slate-500 flex items-center gap-1 mr-1">
+                <Cpu className="w-3 h-3" /> Model
+              </span>
+              {(
+                [
+                  ['', 'Auto'],
+                  ['local', 'Local'],
+                  ['flash', 'Gemini Flash'],
+                  ['pro', 'Gemini Pro'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key || 'auto'}
+                  type="button"
+                  onClick={() => handlePolicyChange(key)}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-medium border transition ${
+                    policyOverride === key
+                      ? key === 'local'
+                        ? 'bg-emerald-600/30 border-emerald-500/60 text-emerald-200'
+                        : key === 'pro'
+                          ? 'bg-amber-600/30 border-amber-500/60 text-amber-200'
+                          : key === 'flash'
+                            ? 'bg-cyan-600/30 border-cyan-500/60 text-cyan-200'
+                            : 'bg-indigo-600/30 border-indigo-500/60 text-indigo-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (!policyOverride) handlePolicyChange('pro');
+                setInput((prev) =>
+                  prev.includes('@wheeljack') ? prev : `@wheeljack ${prev.trimStart()}`,
+                );
+                inputRef.current?.focus();
+              }}
+              title="Route a safe fix or upgrade to @wheeljack (auto-backup, verify, approval-gated restart with rollback)"
+              className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-amber-600/25 border border-slate-700 hover:border-amber-500/40 text-[10px] text-amber-200 flex items-center gap-1 transition"
+            >
+              <Wrench className="w-2.5 h-2.5" /> @wheeljack Fix/Upgrade
+            </button>
+          </div>
+
+          {(voice.listening || voice.error) && (
+            <div
+              className={`mb-2 px-2.5 py-1 rounded-lg text-[11px] flex items-center justify-between gap-2 border ${
+                voice.error
+                  ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  : 'bg-red-500/10 border-red-500/30 text-red-200'
+              }`}
+            >
+              <span className="truncate">
+                {voice.error ? voice.error : `Listening… ${voice.interim || '(speak your command)'}`}
+              </span>
+              {voice.error && (
+                <button onClick={voice.clearError} className="shrink-0">
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="flex gap-2 items-end">
             <textarea
               ref={inputRef}
@@ -1011,6 +1110,25 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
               rows={2}
               className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-indigo-500 resize-none"
             />
+            <button
+              type="button"
+              onClick={voice.toggle}
+              disabled={!voice.supported}
+              title={
+                !voice.supported
+                  ? 'Voice-to-text is not supported in this browser (try Chrome, Edge, or Safari)'
+                  : voice.listening
+                    ? 'Stop listening'
+                    : 'Speak command (voice-to-text)'
+              }
+              className={`px-3 py-2.5 rounded-xl border text-xs flex items-center justify-center transition disabled:opacity-40 ${
+                voice.listening
+                  ? 'bg-red-600 hover:bg-red-500 border-red-400 text-white animate-pulse'
+                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+              }`}
+            >
+              {voice.listening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+            </button>
             <button
               onClick={handleSend}
               disabled={sending || !input.trim() || !selectedThreadId}

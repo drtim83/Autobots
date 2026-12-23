@@ -941,3 +941,160 @@ def test_extract_sections_pdf_ocr_fallback(monkeypatch: pytest.MonkeyPatch) -> N
     sections = knowledge_mod.extract_sections("scan.pdf", b"%PDF-1.4 fake", "application/pdf")
     assert called["ocr"] == 1
     assert sections == [("p.1 (OCR)", "Scanned contract text extracted via OCR.")]
+
+
+@pytest.mark.asyncio
+async def test_llm_router_policy_override_flash_vs_pro(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = ConfigManager(tmp_home)
+    cfg.save_config(
+        {
+            "lock_local_llm": False,
+            "default_gemini_flash": "gemini-flash-test",
+            "default_gemini_pro": "gemini-pro-test",
+        }
+    )
+    cfg.set_secrets({"GEMINI_API_KEY": "fake-key"})
+    llama = LlamaManager(cfg)
+
+    async def _local_ok() -> bool:
+        return True
+
+    monkeypatch.setattr(llama, "is_healthy", _local_ok)
+    router = LLMRouter(cfg, llama)
+
+    assert await router.choose_provider("flash", [{"role": "user", "content": "hi"}], gemini_tier="pro") == (
+        "gemini",
+        "gemini-flash-test",
+    )
+    assert await router.choose_provider("pro", [{"role": "user", "content": "hi"}], gemini_tier="flash") == (
+        "gemini",
+        "gemini-pro-test",
+    )
+    assert await router.choose_provider("local", [{"role": "user", "content": "hi"}], gemini_tier="pro") == (
+        "local",
+        "local/llama.cpp",
+    )
+    assert await router.choose_provider("gemini", [{"role": "user", "content": "hi"}], gemini_tier="pro") == (
+        "gemini",
+        "gemini-pro-test",
+    )
+
+
+@pytest.mark.asyncio
+async def test_self_upgrade_stage_verify_auto_rollback_and_watchdog(tmp_home: Path) -> None:
+    import json
+    import sys
+    from autobots.self_upgrade import SelfUpgradeManager, run_watchdog_once
+
+    repo = tmp_home / "fake_repo"
+    mod_dir = repo / "backend" / "autobots"
+    tests_dir = repo / "tests"
+    mod_dir.mkdir(parents=True)
+    tests_dir.mkdir(parents=True)
+    target = mod_dir / "sample_mod.py"
+    target.write_text("VALUE = 1\n", encoding="utf-8")
+
+    cfg = ConfigManager(tmp_home)
+    mgr = SelfUpgradeManager(cfg, repo_root=repo)
+
+    # Blocked sensitive file & outside root
+    with pytest.raises(PermissionError):
+        mgr.preview_changes([{"path": str(mod_dir / ".env"), "content": "SECRET=1"}])
+    with pytest.raises(PermissionError):
+        mgr.preview_changes([{"path": "/etc/hosts", "content": "nope"}])
+
+    # Valid edit creates snapshot, writes, passes py_compile
+    ok_res = mgr.apply_with_backup(
+        [{"path": "backend/autobots/sample_mod.py", "target": "VALUE = 1", "replacement": "VALUE = 2"}],
+        reason="Bump value to 2",
+        run_tests=False,
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["rolled_back"] is False
+    assert ok_res["verify"]["compile_ok"] is True
+    assert target.read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert "-VALUE = 1" in ok_res["diff"] and "+VALUE = 2" in ok_res["diff"]
+    sid = ok_res["snapshot_id"]
+
+    # Broken syntax edit automatically rolls back to VALUE = 2
+    bad_res = mgr.apply_with_backup(
+        [{"path": "backend/autobots/sample_mod.py", "content": "def broken(:\n"}],
+        reason="Broken edit",
+        run_tests=False,
+    )
+    assert bad_res["ok"] is False
+    assert bad_res["rolled_back"] is True
+    assert target.read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    # Manual restore brings back VALUE = 1
+    rest = mgr.restore_snapshot(sid)
+    assert rest["ok"] is True
+    assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+    # Watchdog auto-rolls back when healthcheck fails (uses unreachable localhost port 1)
+    ok2 = mgr.apply_with_backup(
+        [{"path": "backend/autobots/sample_mod.py", "target": "VALUE = 1", "replacement": "VALUE = 99"}],
+        reason="Upgrade to 99",
+        run_tests=False,
+    )
+    assert target.read_text(encoding="utf-8") == "VALUE = 99\n"
+    snap_dir = mgr.backups_dir / ok2["snapshot_id"]
+    wres = run_watchdog_once(
+        snapshot_dir=snap_dir,
+        health_url="http://127.0.0.1:1/api/health",
+        restart_cmd=[sys.executable, "-c", "pass"],
+        timeout_s=0.3,
+        poll_interval_s=0.05,
+        log_path=cfg.logs_dir / "self_upgrade.log",
+    )
+    assert wres["status"] == "rolled_back"
+    assert wres["rolled_back"] is True
+    assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+    saved = json.loads((snap_dir / "result.json").read_text(encoding="utf-8"))
+    assert saved["rolled_back"] is True
+
+
+@pytest.mark.asyncio
+async def test_self_upgrade_tool_dispatch_and_approval_gate(tmp_home: Path) -> None:
+    import json
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "upg_tool.db")
+    await db.connect()
+    try:
+        hub = WSHub()
+        approvals = ApprovalManager(db, hub)
+        calls: list[tuple[str, str]] = []
+
+        async def _deny(bot_id: str, session_id: str, tool_name: str, arguments: dict, reason: str) -> bool:
+            calls.append((tool_name, reason))
+            return False
+
+        approvals.request_approval = _deny  # type: ignore[method-assign]
+        mem = MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg)))
+        reg = ToolRegistry(cfg, db, mem, approvals)
+        ctx = ToolExecutionContext(bot_id="wheeljack", session_id="s_1", sandbox_dir=tmp_home)
+
+        status, out = await reg.execute("self_upgrade", {"action": "status"}, ctx)
+        assert status == "ok"
+        parsed = json.loads(out)
+        assert "allowed_roots" in parsed
+
+        # stage_edit must request approval and block when denied
+        sample = tmp_home / "custom" / "tools" / "demo_upg.py"
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        sample.write_text("X = 1\n", encoding="utf-8")
+        st2, out2 = await reg.execute(
+            "self_upgrade",
+            {
+                "action": "stage_edit",
+                "reason": "test denial",
+                "edits": [{"path": str(sample), "target": "X = 1", "replacement": "X = 2"}],
+            },
+            ctx,
+        )
+        assert st2 == "denied"
+        assert calls and calls[0][0] == "self_upgrade"
+        assert sample.read_text(encoding="utf-8") == "X = 1\n"
+    finally:
+        await db.close()

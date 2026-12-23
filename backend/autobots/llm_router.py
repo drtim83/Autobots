@@ -109,7 +109,12 @@ class LLMRouter:
         if p == "local":
             return ("local", "local/llama.cpp")
         if p in ("gemini", "flash", "pro"):
-            tier_model = self.cfg_mgr.config.default_gemini_pro if p == "pro" else gemini_model
+            if p == "pro":
+                tier_model = self.cfg_mgr.config.default_gemini_pro
+            elif p == "flash":
+                tier_model = self.cfg_mgr.config.default_gemini_flash
+            else:
+                tier_model = gemini_model
             return ("gemini", tier_model)
         if p == "fallback":
             if local_ready:

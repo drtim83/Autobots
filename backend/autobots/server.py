@@ -1102,6 +1102,22 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
     async def toggle_caffeinate(req: ServiceToggleReq) -> dict[str, Any]:
         return rt.mac_service.set_caffeinate(req.enabled)
 
+    @app.post("/api/voice/transcribe")
+    async def transcribe_voice(file: UploadFile = File(...)) -> dict[str, Any]:
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Empty audio upload.")
+        if len(raw) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Audio exceeds 5 MB limit.")
+        suffix = Path(file.filename or "audio.webm").suffix or ".webm"
+        try:
+            text = await rt.voice_transcriber.transcribe_bytes(raw, suffix=suffix)
+            return {"text": text}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.post("/api/gmail/test")
     async def test_gmail(req: GmailTestReq) -> dict[str, Any]:
         return await rt.gmail_watcher.test_connection(

@@ -26,6 +26,7 @@ from ..gmail_watcher import GmailWatcher
 from ..google_workspace import GoogleWorkspaceClient
 from ..memory import MemoryManager
 from ..microsoft_workspace import MicrosoftWorkspaceClient
+from ..self_upgrade import SelfUpgradeManager
 
 
 _BROWSER_UA = (
@@ -760,6 +761,47 @@ class ToolRegistry:
                         },
                     },
                     "required": [],
+                },
+            },
+            {
+                "name": "self_upgrade",
+                "source": "curated",
+                "category": "System",
+                "risk_level": "requires_approval",
+                "description": (
+                    "Safe Autobots self-upgrade pipeline for @wheeljack: "
+                    "status (inspect snapshots & health), verify (py_compile + optional pytest), "
+                    "stage_edit (approval-gated diff -> auto-backup -> write -> py_compile/tests with auto-rollback), "
+                    "restart_and_verify (approval-gated systemd restart with auto-rollback watchdog if healthcheck fails), "
+                    "rollback (approval-gated restore from snapshot)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "verify", "stage_edit", "restart_and_verify", "rollback"],
+                        },
+                        "reason": {"type": "string", "description": "Short description of the fix or upgrade."},
+                        "edits": {
+                            "type": "array",
+                            "description": "List of edits for stage_edit: {path, target?, replacement?, content?}.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string"},
+                                    "target": {"type": "string"},
+                                    "replacement": {"type": "string"},
+                                    "content": {"type": "string"},
+                                },
+                                "required": ["path"],
+                            },
+                        },
+                        "snapshot_id": {"type": "string", "description": "Snapshot ID (for restart_and_verify or rollback)."},
+                        "run_tests": {"type": "boolean", "description": "Run pytest after py_compile if available (default true for stage_edit)."},
+                        "test_target": {"type": "string", "description": "Optional pytest file path (default tests/test_workspaces_knowledge.py)."},
+                    },
+                    "required": ["action"],
                 },
             },
         ]
@@ -2019,6 +2061,74 @@ class ToolRegistry:
                         location=str(args.get("location") or ""),
                     )
                 return f"Unknown ms_calendar action '{action}'."
+
+        if name == "self_upgrade":
+            mgr = SelfUpgradeManager(self.cfg_mgr)
+            action = str(args.get("action") or "status").strip().lower()
+            reason = str(args.get("reason") or "self-upgrade").strip()
+            snapshot_id = str(args.get("snapshot_id") or "").strip()
+
+            if action == "status":
+                return json.dumps(mgr.status(), indent=2)
+
+            if action == "verify":
+                run_tests = bool(args.get("run_tests", False))
+                test_target = str(args.get("test_target") or "").strip()
+                res = await asyncio.to_thread(mgr.verify, None, run_tests, test_target)
+                return json.dumps(res, indent=2)
+
+            if action == "stage_edit":
+                edits = args.get("edits") or []
+                prepared, diff_preview = await asyncio.to_thread(mgr.preview_changes, edits)
+                file_list = [str(item["path"]) for item in prepared]
+                ok = await self.approval_mgr.request_approval(
+                    ctx.bot_id,
+                    ctx.session_id,
+                    "self_upgrade",
+                    {"action": "stage_edit", "files": file_list, "diff_preview": diff_preview[:2500]},
+                    f"Apply self-upgrade edit ({reason}) to {len(file_list)} file(s) with auto-backup & verify",
+                )
+                if not ok:
+                    raise PermissionError("User denied self_upgrade stage_edit.")
+                run_tests = bool(args.get("run_tests", True))
+                test_target = str(args.get("test_target") or "").strip()
+                res = await asyncio.to_thread(
+                    mgr.apply_with_backup,
+                    edits,
+                    reason,
+                    run_tests,
+                    test_target,
+                    True,
+                )
+                return json.dumps(res, indent=2)
+
+            if action == "restart_and_verify":
+                ok = await self.approval_mgr.request_approval(
+                    ctx.bot_id,
+                    ctx.session_id,
+                    "self_upgrade",
+                    {"action": "restart_and_verify", "snapshot_id": snapshot_id or "(latest)"},
+                    f"Restart Autobots service with healthcheck watchdog & auto-rollback ({snapshot_id or 'latest'})",
+                )
+                if not ok:
+                    raise PermissionError("User denied self_upgrade restart_and_verify.")
+                res = await asyncio.to_thread(mgr.schedule_restart_with_watchdog, snapshot_id)
+                return json.dumps(res, indent=2)
+
+            if action == "rollback":
+                ok = await self.approval_mgr.request_approval(
+                    ctx.bot_id,
+                    ctx.session_id,
+                    "self_upgrade",
+                    {"action": "rollback", "snapshot_id": snapshot_id or "(latest)"},
+                    f"Rollback Autobots code to snapshot '{snapshot_id or 'latest'}'",
+                )
+                if not ok:
+                    raise PermissionError("User denied self_upgrade rollback.")
+                res = await asyncio.to_thread(mgr.restore_snapshot, snapshot_id)
+                return json.dumps(res, indent=2)
+
+            return f"Unknown self_upgrade action '{action}'."
 
         if name == "knowledge_search":
             if not self.knowledge_mgr:

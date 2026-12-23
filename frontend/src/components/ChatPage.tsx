@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
-import { Send, ShieldAlert, Check, X, Terminal, RotateCcw } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Send, ShieldAlert, Check, X, Terminal, RotateCcw, Mic, MicOff } from 'lucide-react';
 import { api } from '../api';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 import type { ApprovalItem, Bot } from '../types';
 
 interface ChatMsg {
@@ -18,6 +19,14 @@ export function ChatPage({ approvals, onRefreshApprovals }: { approvals: Approva
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+
+  const appendVoice = useCallback((text: string) => {
+    setInput((prev) => {
+      if (!prev) return text;
+      return /\s$/.test(prev) ? `${prev}${text}` : `${prev} ${text}`;
+    });
+  }, []);
+  const voice = useVoiceInput({ onFinalTranscript: appendVoice });
 
   const loadRecentSession = async (targetBotId: string) => {
     try {
@@ -54,6 +63,7 @@ export function ChatPage({ approvals, onRefreshApprovals }: { approvals: Approva
   }, []);
 
   const handleSend = async () => {
+    if (voice.listening) voice.stop();
     if (!input.trim() || sending) return;
     const text = input.trim();
     setInput('');
@@ -107,8 +117,8 @@ export function ChatPage({ approvals, onRefreshApprovals }: { approvals: Approva
             className="rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-sm text-white"
           >
             <option value="">Bot Default Routing</option>
-            <option value="local">Force Local llama.cpp</option>
-            <option value="gemini">Force Gemini Flash</option>
+            <option value="local">Force Local (llama.cpp)</option>
+            <option value="flash">Force Gemini Flash</option>
             <option value="pro">Force Gemini Pro</option>
           </select>
           <button
@@ -202,6 +212,26 @@ export function ChatPage({ approvals, onRefreshApprovals }: { approvals: Approva
         ))}
       </div>
 
+      {/* Voice Status / Error */}
+      {(voice.listening || voice.error) && (
+        <div
+          className={`px-3 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 border ${
+            voice.error
+              ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              : 'bg-red-500/10 border-red-500/30 text-red-200'
+          }`}
+        >
+          <span className="truncate">
+            {voice.error ? voice.error : `Listening… ${voice.interim || '(speak your command)'}`}
+          </span>
+          {voice.error && (
+            <button onClick={voice.clearError} className="shrink-0">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Input */}
       <div className="flex gap-2">
         <input
@@ -211,6 +241,25 @@ export function ChatPage({ approvals, onRefreshApprovals }: { approvals: Approva
           placeholder={`Message @${botId}...`}
           className="flex-1 rounded-xl bg-slate-900 border border-slate-700 px-4 py-2.5 text-sm text-white"
         />
+        <button
+          type="button"
+          onClick={voice.toggle}
+          disabled={!voice.supported}
+          title={
+            !voice.supported
+              ? 'Voice-to-text is not supported in this browser (try Chrome, Edge, or Safari)'
+              : voice.listening
+                ? 'Stop listening'
+                : 'Speak command (voice-to-text)'
+          }
+          className={`px-3.5 py-2.5 rounded-xl border text-sm flex items-center justify-center transition disabled:opacity-40 ${
+            voice.listening
+              ? 'bg-red-600 hover:bg-red-500 border-red-400 text-white animate-pulse'
+              : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+          }`}
+        >
+          {voice.listening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+        </button>
         <button
           onClick={handleSend}
           disabled={sending || !input.trim()}
