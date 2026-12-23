@@ -1343,8 +1343,16 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
     # ── Knowledge Base (RAG + Citations) ──────────────────────────────────
 
     @app.get("/api/knowledge")
-    async def list_knowledge(scope_type: str | None = None, scope_id: str | None = None) -> dict[str, Any]:
-        return {"docs": await rt.knowledge.list_docs(scope_type=scope_type, scope_id=scope_id)}
+    async def list_knowledge(
+        scope_type: str | None = None,
+        scope_id: str | None = None,
+        include_global: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "docs": await rt.knowledge.list_docs(
+                scope_type=scope_type, scope_id=scope_id, include_global=include_global
+            )
+        }
 
     @app.post("/api/knowledge/upload")
     async def upload_knowledge(
@@ -1399,10 +1407,18 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
 
     @app.get("/api/knowledge/search")
     async def search_knowledge(
-        query: str, workspace_id: str = "", bot_id: str = "", limit: int = 6
+        query: str,
+        workspace_id: str = "",
+        bot_id: str = "",
+        limit: int = 6,
+        include_global: bool = True,
     ) -> dict[str, Any]:
         hits = await rt.knowledge.search(
-            query=query, workspace_id=workspace_id, bot_id=bot_id, limit=limit
+            query=query,
+            workspace_id=workspace_id,
+            bot_id=bot_id,
+            limit=limit,
+            include_global=include_global,
         )
         return {"hits": hits}
 

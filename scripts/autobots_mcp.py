@@ -15,7 +15,10 @@ import base64
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -283,6 +286,53 @@ async def _vm_local_kb(action: str, query: str = "", top_k: int = 5, timeout: fl
 # ── Tool implementations ─────────────────────────────────────────────────
 
 
+def _ocr_pdf_file(path: Path, max_pages: int = 30, dpi: int = 180) -> str:
+    """Fallback OCR for scanned PDFs using Ghostscript + Tesseract if available."""
+    gs = shutil.which("gs")
+    tess = shutil.which("tesseract")
+    if not gs or not tess:
+        return ""
+    cap = max(1, min(int(max_pages), 50))
+    parts: list[str] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="autobots_mcp_ocr_") as tmp:
+            out_pat = str(Path(tmp) / "p%03d.png")
+            subprocess.run(
+                [
+                    gs,
+                    "-q",
+                    "-dNOPAUSE",
+                    "-dBATCH",
+                    "-dFirstPage=1",
+                    f"-dLastPage={cap}",
+                    "-sDEVICE=pnggray",
+                    f"-r{dpi}",
+                    f"-sOutputFile={out_pat}",
+                    str(path),
+                ],
+                capture_output=True,
+                timeout=90,
+                check=False,
+            )
+            for img in sorted(Path(tmp).glob("p*.png")):
+                try:
+                    res = subprocess.run(
+                        [tess, str(img), "stdout", "-l", "eng", "--psm", "3"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    txt = (res.stdout or "").strip()
+                    if txt:
+                        parts.append(txt)
+                except Exception:
+                    continue
+    except Exception:
+        return ""
+    return "\n\n".join(parts).strip()
+
+
 def _extract_local_file(path_str: str, max_chars: int = 60000) -> tuple[str, str]:
     target = Path(path_str).expanduser().resolve()
     name_low = target.name.lower()
@@ -304,6 +354,10 @@ def _extract_local_file(path_str: str, max_chars: int = 60000) -> tuple[str, str
             except Exception:
                 continue
         text = "\n\n".join(parts).strip()
+        if len(text) < 40 and len(reader.pages) > 0:
+            ocr_text = _ocr_pdf_file(target, max_pages=min(len(reader.pages), 30), dpi=180)
+            if ocr_text:
+                text = ocr_text
     else:
         text = target.read_text(encoding="utf-8", errors="replace").strip()
     return target.name, text[:max_chars]

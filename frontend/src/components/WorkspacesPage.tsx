@@ -12,6 +12,7 @@ import {
   Paperclip,
   Pin,
   Plus,
+  RefreshCw,
   Search,
   Send,
   ShieldAlert,
@@ -67,9 +68,12 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
 
   // Knowledge panel
   const [showKb, setShowKb] = useState(true);
-  const [kbScopeType, setKbScopeType] = useState<'workspace' | 'bot'>('workspace');
+  const [kbScopeType, setKbScopeType] = useState<'all' | 'workspace' | 'global' | 'bot'>('all');
   const [kbBotId, setKbBotId] = useState('optimus');
   const [kbDocs, setKbDocs] = useState<KnowledgeDoc[]>([]);
+  const [kbFilter, setKbFilter] = useState('');
+  const [kbSyncing, setKbSyncing] = useState(false);
+  const [kbNotice, setKbNotice] = useState('');
   const [kbUploading, setKbUploading] = useState(false);
   const [showNoteForm, setShowNoteForm] = useState(false);
   const [noteTitle, setNoteTitle] = useState('');
@@ -142,13 +146,25 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
   }, [selectedThreadId, wsTick]);
 
   const refreshKb = async () => {
-    const targetId = kbScopeType === 'workspace' ? currentWs?.id || '' : kbBotId;
-    if (!targetId) {
-      setKbDocs([]);
-      return;
-    }
     try {
-      const res = await api.listKnowledge(kbScopeType, targetId);
+      if (kbScopeType === 'global') {
+        const res = await api.listKnowledge('global');
+        setKbDocs(res.docs);
+        return;
+      }
+      if (kbScopeType === 'all') {
+        const res = currentWs?.id
+          ? await api.listKnowledge('workspace', currentWs.id, true)
+          : await api.listKnowledge('global');
+        setKbDocs(res.docs);
+        return;
+      }
+      const targetId = kbScopeType === 'workspace' ? currentWs?.id || '' : kbBotId;
+      if (!targetId) {
+        setKbDocs([]);
+        return;
+      }
+      const res = await api.listKnowledge(kbScopeType, targetId, false);
       setKbDocs(res.docs);
     } catch {
       /* ignore */
@@ -335,15 +351,17 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
     }
   };
 
+  const kbUploadScope: 'workspace' | 'bot' = kbScopeType === 'bot' ? 'bot' : 'workspace';
+  const kbUploadTargetId = kbUploadScope === 'bot' ? kbBotId : currentWs?.id || '';
+
   const handleFileUpload = async (files: FileList | null) => {
     if (!files || !files.length) return;
-    const targetId = kbScopeType === 'workspace' ? currentWs?.id || '' : kbBotId;
-    if (!targetId) return;
+    if (!kbUploadTargetId) return;
     setKbUploading(true);
     setErrorMsg('');
     try {
       for (const f of Array.from(files)) {
-        await api.uploadKnowledge(kbScopeType, targetId, f);
+        await api.uploadKnowledge(kbUploadScope, kbUploadTargetId, f);
       }
       await refreshKb();
     } catch (err) {
@@ -354,13 +372,12 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
   };
 
   const handleAddNote = async () => {
-    const targetId = kbScopeType === 'workspace' ? currentWs?.id || '' : kbBotId;
-    if (!targetId || !noteTitle.trim() || !noteBody.trim()) return;
+    if (!kbUploadTargetId || !noteTitle.trim() || !noteBody.trim()) return;
     setErrorMsg('');
     try {
       await api.addKnowledgeNote({
-        scope_type: kbScopeType,
-        scope_id: targetId,
+        scope_type: kbUploadScope,
+        scope_id: kbUploadTargetId,
         title: noteTitle.trim(),
         content: noteBody.trim(),
       });
@@ -374,14 +391,13 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
   };
 
   const handleImportDrive = async () => {
-    const targetId = kbScopeType === 'workspace' ? currentWs?.id || '' : kbBotId;
-    if (!targetId || !driveFileId.trim()) return;
+    if (!kbUploadTargetId || !driveFileId.trim()) return;
     setKbUploading(true);
     setErrorMsg('');
     try {
       await api.importKnowledgeDrive({
-        scope_type: kbScopeType,
-        scope_id: targetId,
+        scope_type: kbUploadScope,
+        scope_id: kbUploadTargetId,
         file_id: driveFileId.trim(),
       });
       setDriveFileId('');
@@ -393,6 +409,40 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
       setKbUploading(false);
     }
   };
+
+  const handleSyncDownloads = async () => {
+    if (kbSyncing) return;
+    setKbSyncing(true);
+    setKbNotice('');
+    setErrorMsg('');
+    try {
+      const res = await api.startLocalSwarm('kb', 'index downloads');
+      const runId = res.run?.id || '';
+      setKbNotice(
+        runId
+          ? `Syncing Mac Downloads (OCR + Nomic v1.5) via ${runId}. Check Swarm tab or refresh shortly.`
+          : 'Downloads sync started.',
+      );
+      setTimeout(() => {
+        refreshKb();
+      }, 6000);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setKbSyncing(false);
+    }
+  };
+
+  const filteredKbDocs = useMemo(() => {
+    const q = kbFilter.trim().toLowerCase();
+    if (!q) return kbDocs;
+    return kbDocs.filter(
+      (d) =>
+        (d.title || '').toLowerCase().includes(q) ||
+        (d.filename || '').toLowerCase().includes(q) ||
+        (d.source_type || '').toLowerCase().includes(q),
+    );
+  }, [kbDocs, kbFilter]);
 
   const handleKbSearch = async () => {
     if (!kbSearchQ.trim()) {
@@ -975,28 +1025,54 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
       {/* Right Pane: Knowledge Base (Phase 2) */}
       {showKb && (
         <aside className="w-80 shrink-0 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col overflow-hidden">
-          <div className="p-3 border-b border-slate-800 flex items-center justify-between">
-            <span className="text-xs font-semibold text-white flex items-center gap-1.5">
-              <BookOpen className="w-3.5 h-3.5 text-emerald-400" /> Knowledge Base
-            </span>
-            <div className="flex rounded-lg bg-slate-950 p-0.5 text-[11px] border border-slate-800">
+          <div className="p-3 border-b border-slate-800 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                <BookOpen className="w-3.5 h-3.5 text-emerald-400" /> Knowledge Base
+                <span className="px-1.5 py-0.5 rounded-full bg-slate-800 text-[10px] text-slate-300 font-normal">
+                  {kbDocs.length}
+                </span>
+              </span>
               <button
-                onClick={() => setKbScopeType('workspace')}
-                className={`px-2 py-0.5 rounded ${
-                  kbScopeType === 'workspace' ? 'bg-indigo-600 text-white' : 'text-slate-400'
-                }`}
+                onClick={handleSyncDownloads}
+                disabled={kbSyncing}
+                title="Index new or scanned PDFs from Mac ~/Downloads into the Shared Semantic KB"
+                className="px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/30 text-[10px] font-medium text-emerald-300 flex items-center gap-1 disabled:opacity-50"
               >
-                Workspace
-              </button>
-              <button
-                onClick={() => setKbScopeType('bot')}
-                className={`px-2 py-0.5 rounded ${
-                  kbScopeType === 'bot' ? 'bg-indigo-600 text-white' : 'text-slate-400'
-                }`}
-              >
-                Mate
+                <RefreshCw className={`w-2.5 h-2.5 ${kbSyncing ? 'animate-spin' : ''}`} />
+                {kbSyncing ? 'Syncing…' : 'Sync Downloads'}
               </button>
             </div>
+            <div className="grid grid-cols-4 gap-0.5 rounded-lg bg-slate-950 p-0.5 text-[10px] border border-slate-800">
+              {(
+                [
+                  ['all', 'All'],
+                  ['workspace', 'Workspace'],
+                  ['global', 'Shared KB'],
+                  ['bot', 'Mate'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  onClick={() => setKbScopeType(key)}
+                  className={`px-1.5 py-1 rounded font-medium transition ${
+                    kbScopeType === key
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {kbNotice && (
+              <div className="px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-300 flex items-start justify-between gap-1">
+                <span>{kbNotice}</span>
+                <button onClick={() => setKbNotice('')} className="shrink-0">
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
           </div>
 
           {kbScopeType === 'bot' && (
@@ -1092,6 +1168,14 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                 <Search className="w-3.5 h-3.5" />
               </button>
             </div>
+            {kbDocs.length > 5 && (
+              <input
+                value={kbFilter}
+                onChange={(e) => setKbFilter(e.target.value)}
+                placeholder={`Filter ${kbDocs.length} documents by filename...`}
+                className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-800 text-[11px] text-slate-200 placeholder:text-slate-500"
+              />
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 space-y-2">
@@ -1112,12 +1196,16 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
               </div>
             )}
 
-            {kbDocs.length === 0 ? (
+            {filteredKbDocs.length === 0 ? (
               <div className="text-xs text-slate-500 text-center py-6">
-                No documents indexed in this {kbScopeType} yet. Upload PDFs, DOCX, Markdown, or add notes.
+                {kbDocs.length === 0
+                  ? kbScopeType === 'global'
+                    ? 'Shared Semantic KB is empty. Click "Sync Downloads" or run `kb index downloads`.'
+                    : `No documents indexed in this ${kbScopeType === 'all' ? 'workspace' : kbScopeType} yet. Upload PDFs, DOCX, Markdown, or add notes.`
+                  : `No documents match "${kbFilter}".`}
               </div>
             ) : (
-              kbDocs.map((d) => (
+              filteredKbDocs.map((d) => (
                 <div
                   key={d.id}
                   className="p-2.5 rounded-lg border border-slate-800 bg-slate-950/70 space-y-1 text-xs"
@@ -1140,9 +1228,16 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                       <Trash2 className="w-3 h-3" />
                     </button>
                   </div>
-                  <div className="flex items-center justify-between text-[10px] text-slate-400">
-                    <span>
-                      {d.source_type} • {d.chunk_count} chunks
+                  <div className="flex items-center justify-between text-[10px] text-slate-400 gap-1">
+                    <span className="flex items-center gap-1 min-w-0 truncate">
+                      {d.scope_type === 'global' && (
+                        <span className="px-1 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[9px] shrink-0">
+                          {d.embedded_count ? 'Nomic' : 'Shared KB'}
+                        </span>
+                      )}
+                      <span className="truncate">
+                        {d.source_type} • {d.chunk_count} chunks
+                      </span>
                     </span>
                     <button
                       onClick={async () => {
@@ -1153,7 +1248,7 @@ export function WorkspacesPage({ approvals, wsTick, onRefreshApprovals }: Props)
                           setErrorMsg(err instanceof Error ? err.message : String(err));
                         }
                       }}
-                      className={`px-1.5 py-0.5 rounded font-semibold ${
+                      className={`px-1.5 py-0.5 rounded font-semibold shrink-0 ${
                         d.enabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-500'
                       }`}
                     >

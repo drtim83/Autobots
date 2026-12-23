@@ -66,6 +66,11 @@ export const api = {
   getSwarm: (id: string) => req<import('./types').SwarmRun>(`/api/swarm/${id}`),
   startSwarm: (body: { goal: string; coordinator_bot_id: string; worker_bot_ids?: string[] }) =>
     req<import('./types').SwarmRun>('/api/swarm', { method: 'POST', body: JSON.stringify(body) }),
+  startLocalSwarm: (kind: string, arg = '') =>
+    req<{ run: import('./types').SwarmRun }>('/api/swarm/local', {
+      method: 'POST',
+      body: JSON.stringify({ kind, arg }),
+    }),
   stopSwarm: (id: string) => req<import('./types').SwarmRun>(`/api/swarm/${id}/stop`, { method: 'POST' }),
 
   listApprovals: (status?: string) => req<{ approvals: import('./types').ApprovalItem[] }>(`/api/approvals${status ? `?status=${status}` : ''}`),
@@ -209,10 +214,15 @@ export const api = {
       body: JSON.stringify({ content, policy_override: policyOverride || null }),
     }),
 
-  listKnowledge: (scopeType?: 'workspace' | 'bot', scopeId?: string) => {
+  listKnowledge: (
+    scopeType?: 'workspace' | 'bot' | 'global',
+    scopeId?: string,
+    includeGlobal = false,
+  ) => {
     const qs = new URLSearchParams();
     if (scopeType) qs.set('scope_type', scopeType);
     if (scopeId) qs.set('scope_id', scopeId);
+    if (includeGlobal) qs.set('include_global', 'true');
     const q = qs.toString();
     return req<{ docs: import('./types').KnowledgeDoc[] }>(`/api/knowledge${q ? `?${q}` : ''}`);
   },
@@ -234,10 +244,17 @@ export const api = {
       body: JSON.stringify({ enabled }),
     }),
   deleteKnowledgeDoc: (docId: string) => req<{ deleted: string }>(`/api/knowledge/${docId}`, { method: 'DELETE' }),
-  searchKnowledge: (query: string, workspaceId = '', botId = '', limit = 6) => {
+  searchKnowledge: (
+    query: string,
+    workspaceId = '',
+    botId = '',
+    limit = 6,
+    includeGlobal = true,
+  ) => {
     const qs = new URLSearchParams({ query, limit: String(limit) });
     if (workspaceId) qs.set('workspace_id', workspaceId);
     if (botId) qs.set('bot_id', botId);
+    if (!includeGlobal) qs.set('include_global', 'false');
     return req<{ hits: import('./types').KnowledgeHit[] }>(`/api/knowledge/search?${qs.toString()}`);
   },
 };

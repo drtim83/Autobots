@@ -261,7 +261,7 @@ export interface WorkspaceMessage {
 
 export interface KnowledgeDoc {
   id: string;
-  scope_type: 'workspace' | 'bot';
+  scope_type: 'workspace' | 'bot' | 'global';
   scope_id: string;
   title: string;
   filename: string;
@@ -270,6 +270,7 @@ export interface KnowledgeDoc {
   mime_type: string;
   char_count: number;
   chunk_count: number;
+  embedded_count?: number;
   enabled: number;
   created_at: string;
 }

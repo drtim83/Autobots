@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import io
+import json
+import math
+import os
 import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -32,6 +40,104 @@ def _safe_filename(name: str) -> str:
     return cleaned or "document.txt"
 
 
+def _ocr_pdf_bytes(raw_bytes: bytes, max_pages: int = 25, dpi: int = 180) -> list[tuple[str, str]]:
+    """Fallback OCR for scanned PDFs using Ghostscript + Tesseract if available."""
+    gs = shutil.which("gs")
+    tess = shutil.which("tesseract")
+    if not gs or not tess or not raw_bytes:
+        return []
+    cap = max(1, min(int(max_pages), 50))
+    sections: list[tuple[str, str]] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="autobots_kbm_ocr_") as tmp:
+            pdf_path = Path(tmp) / "input.pdf"
+            pdf_path.write_bytes(raw_bytes)
+            out_pat = str(Path(tmp) / "p%03d.png")
+            subprocess.run(
+                [
+                    gs,
+                    "-q",
+                    "-dNOPAUSE",
+                    "-dBATCH",
+                    "-dFirstPage=1",
+                    f"-dLastPage={cap}",
+                    "-sDEVICE=pnggray",
+                    f"-r{dpi}",
+                    f"-sOutputFile={out_pat}",
+                    str(pdf_path),
+                ],
+                capture_output=True,
+                timeout=90,
+                check=False,
+            )
+            for idx, img in enumerate(sorted(Path(tmp).glob("p*.png")), 1):
+                try:
+                    res = subprocess.run(
+                        [tess, str(img), "stdout", "-l", "eng", "--psm", "3"],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    txt = (res.stdout or "").strip()
+                    if txt:
+                        sections.append((f"p.{idx} (OCR)", txt))
+                except Exception:
+                    continue
+    except Exception:
+        return []
+    return sections
+
+
+def _encode_skb_id(doc_key: str) -> str:
+    return "skb_" + base64.urlsafe_b64encode(doc_key.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_skb_id(doc_id: str) -> str | None:
+    if not doc_id or not doc_id.startswith("skb_"):
+        return None
+    raw = doc_id[4:]
+    pad = "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(raw + pad).decode("utf-8")
+    except Exception:
+        return None
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def _row_to_skb_doc(r: sqlite3.Row) -> dict[str, Any]:
+    doc_key = str(r["doc_key"])
+    filename = str(r["filename"])
+    source = str(r["source"] or "local")
+    keys = r.keys()
+    enabled_val = int(r["enabled"]) if "enabled" in keys and r["enabled"] is not None else 1
+    return {
+        "id": _encode_skb_id(doc_key),
+        "scope_type": "global",
+        "scope_id": "semantic_kb",
+        "title": filename,
+        "filename": filename,
+        "source_type": f"kb:{source}",
+        "source_ref": doc_key,
+        "mime_type": "application/pdf" if filename.lower().endswith(".pdf") else "text/plain",
+        "char_count": int(r["total_chars"] or 0),
+        "chunk_count": int(r["chunk_count"] or 0),
+        "embedded_count": int(r["embedded_count"] or 0),
+        "enabled": enabled_val,
+        "created_at": str(r["updated_at"] or ""),
+    }
+
+
 def extract_sections(filename: str, raw_bytes: bytes, mime_type: str = "") -> list[tuple[str, str]]:
     """Extract (page_label, text) sections from PDF, DOCX, HTML, or plain-text bytes."""
     ext = Path(filename or "").suffix.lower()
@@ -46,6 +152,8 @@ def extract_sections(filename: str, raw_bytes: bytes, mime_type: str = "") -> li
             txt = (page.extract_text() or "").strip()
             if txt:
                 sections.append((f"p.{idx}", txt))
+        if not sections and len(reader.pages) > 0:
+            sections = _ocr_pdf_bytes(raw_bytes, max_pages=min(len(reader.pages), 25), dpi=180)
         return sections
 
     if ext == ".docx" or "wordprocessingml" in mime:
@@ -124,6 +232,211 @@ class KnowledgeManager:
         d = self.cfg_mgr.home / "knowledge" / scope_type / scope_id
         d.mkdir(parents=True, exist_ok=True)
         return d
+
+    def _semantic_kb_path(self) -> Path:
+        return self.cfg_mgr.home / "knowledge_base.db"
+
+    def _open_semantic_kb(self) -> sqlite3.Connection | None:
+        db_path = self._semantic_kb_path()
+        if not db_path.is_file():
+            return None
+        con = sqlite3.connect(str(db_path))
+        con.row_factory = sqlite3.Row
+        try:
+            tbl = con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='kb_docs'"
+            ).fetchone()
+            if not tbl:
+                con.close()
+                return None
+            try:
+                con.execute("ALTER TABLE kb_docs ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+                con.commit()
+            except sqlite3.OperationalError:
+                pass
+        except Exception:
+            con.close()
+            return None
+        return con
+
+    def _list_semantic_kb_docs(self) -> list[dict[str, Any]]:
+        con = self._open_semantic_kb()
+        if con is None:
+            return []
+        try:
+            rows = con.execute("SELECT * FROM kb_docs ORDER BY updated_at DESC").fetchall()
+            return [_row_to_skb_doc(r) for r in rows]
+        finally:
+            con.close()
+
+    def _toggle_semantic_kb_doc(self, doc_key: str, enabled: bool) -> dict[str, Any] | None:
+        con = self._open_semantic_kb()
+        if con is None:
+            return None
+        try:
+            row = con.execute("SELECT * FROM kb_docs WHERE doc_key = ?", (doc_key,)).fetchone()
+            if not row:
+                return None
+            con.execute(
+                "UPDATE kb_docs SET enabled = ? WHERE doc_key = ?",
+                (1 if enabled else 0, doc_key),
+            )
+            con.commit()
+            updated = con.execute("SELECT * FROM kb_docs WHERE doc_key = ?", (doc_key,)).fetchone()
+            return _row_to_skb_doc(updated) if updated else None
+        finally:
+            con.close()
+
+    def _delete_semantic_kb_doc(self, doc_key: str) -> bool:
+        con = self._open_semantic_kb()
+        if con is None:
+            return False
+        try:
+            row = con.execute("SELECT doc_key FROM kb_docs WHERE doc_key = ?", (doc_key,)).fetchone()
+            old_chunks = con.execute(
+                "SELECT id, content, filename FROM kb_chunks WHERE doc_key = ?", (doc_key,)
+            ).fetchall()
+            if not row and not old_chunks:
+                return False
+            for oc in old_chunks:
+                try:
+                    con.execute(
+                        "INSERT INTO kb_chunks_fts(kb_chunks_fts, rowid, content, filename) VALUES ('delete', ?, ?, ?)",
+                        (oc["id"], oc["content"], oc["filename"]),
+                    )
+                except Exception:
+                    pass
+            con.execute("DELETE FROM kb_chunks WHERE doc_key = ?", (doc_key,))
+            con.execute("DELETE FROM kb_docs WHERE doc_key = ?", (doc_key,))
+            con.commit()
+            return True
+        finally:
+            con.close()
+
+    async def _embed_query_nomic(self, query: str) -> list[float] | None:
+        raw = (query or "").strip()[:6000]
+        if not raw:
+            return None
+        if not raw.startswith(("search_query:", "search_document:")):
+            raw = "search_query: " + raw
+        url = os.environ.get("AUTOBOTS_EMBED_URL", "http://127.0.0.1:8081/v1/embeddings").strip()
+        try:
+            async with httpx.AsyncClient(timeout=4.0, trust_env=False) as client:
+                r = await client.post(url, json={"input": raw, "model": "nomic-embed-text-v1.5"})
+                if r.status_code != 200:
+                    return None
+                vec = r.json()["data"][0]["embedding"]
+                return [float(x) for x in vec] if vec else None
+        except Exception:
+            return None
+
+    def _search_semantic_kb_sync(
+        self,
+        query: str,
+        qvec: list[float] | None,
+        limit: int = 6,
+    ) -> list[dict[str, Any]]:
+        con = self._open_semantic_kb()
+        if con is None:
+            return []
+        try:
+            candidates: dict[int, dict[str, Any]] = {}
+            tokens = list(dict.fromkeys(_WORD_RE.findall(query or "")))[:10]
+            if tokens:
+                fts_q = " OR ".join(f'"{t}"' for t in tokens)
+                try:
+                    rows = con.execute(
+                        """
+                        SELECT c.id, c.doc_key, c.filename, c.chunk_idx, c.content, bm25(kb_chunks_fts) AS rank
+                        FROM kb_chunks_fts
+                        JOIN kb_chunks c ON c.id = kb_chunks_fts.rowid
+                        LEFT JOIN kb_docs d ON d.doc_key = c.doc_key
+                        WHERE COALESCE(d.enabled, 1) = 1 AND kb_chunks_fts MATCH ?
+                        ORDER BY rank ASC
+                        LIMIT 12
+                        """,
+                        (fts_q,),
+                    ).fetchall()
+                    for idx, r in enumerate(rows):
+                        candidates[int(r["id"])] = {
+                            "id": int(r["id"]),
+                            "doc_key": str(r["doc_key"]),
+                            "filename": str(r["filename"]),
+                            "chunk_idx": int(r["chunk_idx"]),
+                            "content": str(r["content"] or ""),
+                            "fts_score": max(0.05, 0.5 - idx * 0.03),
+                            "vec_sim": 0.0,
+                        }
+                except Exception:
+                    pass
+
+            if qvec:
+                rows = con.execute(
+                    """
+                    SELECT c.id, c.doc_key, c.filename, c.chunk_idx, c.content, c.embedding_json
+                    FROM kb_chunks c
+                    LEFT JOIN kb_docs d ON d.doc_key = c.doc_key
+                    WHERE COALESCE(d.enabled, 1) = 1 AND c.embedding_json != ''
+                    """
+                ).fetchall()
+                for r in rows:
+                    try:
+                        vec = json.loads(r["embedding_json"])
+                        sim = _cosine(qvec, vec)
+                    except Exception:
+                        continue
+                    rid = int(r["id"])
+                    if rid in candidates:
+                        candidates[rid]["vec_sim"] = sim
+                    elif sim > 0.25:
+                        candidates[rid] = {
+                            "id": rid,
+                            "doc_key": str(r["doc_key"]),
+                            "filename": str(r["filename"]),
+                            "chunk_idx": int(r["chunk_idx"]),
+                            "content": str(r["content"] or ""),
+                            "fts_score": 0.0,
+                            "vec_sim": sim,
+                        }
+
+            if not candidates:
+                return []
+
+            ranked = sorted(
+                candidates.values(),
+                key=lambda x: x["vec_sim"] * 1.5 + x["fts_score"],
+                reverse=True,
+            )[: max(1, limit)]
+
+            results: list[dict[str, Any]] = []
+            for it in ranked:
+                fname = it["filename"]
+                plabel = f"chunk {it['chunk_idx']}"
+                content = it["content"]
+                results.append(
+                    {
+                        "chunk_id": f"skbc_{it['id']}",
+                        "doc_id": _encode_skb_id(it["doc_key"]),
+                        "title": fname,
+                        "filename": fname,
+                        "scope_type": "global",
+                        "scope_id": "semantic_kb",
+                        "page_label": plabel,
+                        "chunk_index": it["chunk_idx"],
+                        "citation": f"[Source: {fname}, {plabel}]",
+                        "snippet": content[:240],
+                        "content": content,
+                    }
+                )
+            return results
+        finally:
+            con.close()
+
+    async def _search_semantic_kb(self, query: str, limit: int = 6) -> list[dict[str, Any]]:
+        if not self._semantic_kb_path().is_file():
+            return []
+        qvec = await self._embed_query_nomic(query)
+        return await asyncio.to_thread(self._search_semantic_kb_sync, query, qvec, limit)
 
     async def ingest_bytes(
         self,
@@ -280,20 +593,33 @@ class KnowledgeManager:
         self,
         scope_type: str | None = None,
         scope_id: str | None = None,
+        include_global: bool = False,
     ) -> list[dict[str, Any]]:
+        if scope_type == "global":
+            return await asyncio.to_thread(self._list_semantic_kb_docs)
         if scope_type and scope_id:
-            return await self.db.fetchall(
+            docs = await self.db.fetchall(
                 "SELECT * FROM knowledge_docs WHERE scope_type = ? AND scope_id = ? ORDER BY created_at DESC",
                 (scope_type, scope_id),
             )
-        if scope_type:
-            return await self.db.fetchall(
+        elif scope_type:
+            docs = await self.db.fetchall(
                 "SELECT * FROM knowledge_docs WHERE scope_type = ? ORDER BY created_at DESC",
                 (scope_type,),
             )
-        return await self.db.fetchall("SELECT * FROM knowledge_docs ORDER BY created_at DESC")
+        else:
+            docs = await self.db.fetchall("SELECT * FROM knowledge_docs ORDER BY created_at DESC")
+        if include_global or scope_type is None:
+            gdocs = await asyncio.to_thread(self._list_semantic_kb_docs)
+            combined = list(docs) + gdocs
+            combined.sort(key=lambda d: str(d.get("created_at") or ""), reverse=True)
+            return combined
+        return docs
 
     async def toggle_doc(self, doc_id: str, enabled: bool) -> dict[str, Any] | None:
+        skb_key = _decode_skb_id(doc_id)
+        if skb_key is not None:
+            return await asyncio.to_thread(self._toggle_semantic_kb_doc, skb_key, enabled)
         await self.db.execute(
             "UPDATE knowledge_docs SET enabled = ? WHERE id = ?",
             (1 if enabled else 0, doc_id),
@@ -301,6 +627,9 @@ class KnowledgeManager:
         return await self.db.fetchone("SELECT * FROM knowledge_docs WHERE id = ?", (doc_id,))
 
     async def delete_doc(self, doc_id: str) -> bool:
+        skb_key = _decode_skb_id(doc_id)
+        if skb_key is not None:
+            return await asyncio.to_thread(self._delete_semantic_kb_doc, skb_key)
         doc = await self.db.fetchone("SELECT * FROM knowledge_docs WHERE id = ?", (doc_id,))
         if not doc:
             return False
@@ -341,6 +670,7 @@ class KnowledgeManager:
         workspace_id: str = "",
         bot_id: str = "",
         limit: int = 6,
+        include_global: bool = True,
     ) -> list[dict[str, Any]]:
         scopes: list[tuple[str, str]] = []
         if workspace_id:
@@ -418,7 +748,11 @@ class KnowledgeManager:
                     "content": content,
                 }
             )
-        return results
+        if include_global and len(results) < limit:
+            remaining = max(1, limit - len(results))
+            ghits = await self._search_semantic_kb(raw_q, limit=remaining)
+            results.extend(ghits)
+        return results[:limit]
 
     def format_context_block(self, hits: list[dict[str, Any]]) -> str:
         if not hits:

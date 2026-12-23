@@ -814,3 +814,130 @@ async def test_local_trimmer_preserves_last_user_message_for_jinja(tmp_home: Pat
     assert len(tool_msgs) == 1
     assert "...[trimmed for local context]" in tool_msgs[0]["content"]
     assert len(tool_msgs[0]["content"]) < len(huge_apps)
+
+
+@pytest.mark.asyncio
+async def test_unified_semantic_kb_list_search_toggle_delete(tmp_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    # Build a synthetic knowledge_base.db matching local_kb.py schema (without enabled column to test migration)
+    skb_path = tmp_home / "knowledge_base.db"
+    con = sqlite3.connect(str(skb_path))
+    con.execute(
+        """
+        CREATE TABLE kb_docs (
+            doc_key TEXT PRIMARY KEY,
+            filename TEXT NOT NULL,
+            source TEXT NOT NULL,
+            chunk_count INTEGER NOT NULL DEFAULT 0,
+            embedded_count INTEGER NOT NULL DEFAULT 0,
+            total_chars INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE kb_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_key TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            embedding_json TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE VIRTUAL TABLE kb_chunks_fts USING fts5(
+            content, filename, content='kb_chunks', content_rowid='id'
+        )
+        """
+    )
+    con.execute(
+        "INSERT INTO kb_docs (doc_key, filename, source, chunk_count, embedded_count, total_chars, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("hb00073.pdf", "HB00073.pdf", "mac_downloads", 1, 1, 120, "2026-12-23T09:00:00+00:00"),
+    )
+    cur = con.execute(
+        "INSERT INTO kb_chunks (doc_key, filename, chunk_idx, content, embedding_json) VALUES (?, ?, ?, ?, ?)",
+        ("hb00073.pdf", "HB00073.pdf", 1, "House Bill 73 regulates artificial intelligence in the Philippines.", ""),
+    )
+    con.execute(
+        "INSERT INTO kb_chunks_fts(rowid, content, filename) VALUES (?, ?, ?)",
+        (cur.lastrowid, "House Bill 73 regulates artificial intelligence in the Philippines.", "HB00073.pdf"),
+    )
+    con.commit()
+    con.close()
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "kb_unified.db")
+    await db.connect()
+    try:
+        kb = KnowledgeManager(cfg, db)
+        # Avoid hitting live Nomic embedder during unit tests
+        async def _no_embed(_query: str):
+            return None
+
+        monkeypatch.setattr(kb, "_embed_query_nomic", _no_embed)
+
+        ws_only = await kb.list_docs(scope_type="workspace", scope_id="ws_1", include_global=False)
+        assert ws_only == []
+
+        gdocs = await kb.list_docs(scope_type="global")
+        assert len(gdocs) == 1
+        assert gdocs[0]["filename"] == "HB00073.pdf"
+        assert gdocs[0]["scope_type"] == "global"
+        assert gdocs[0]["enabled"] == 1
+        assert gdocs[0]["embedded_count"] == 1
+
+        combined = await kb.list_docs(scope_type="workspace", scope_id="ws_1", include_global=True)
+        assert len(combined) == 1
+
+        hits = await kb.search("artificial intelligence Philippines", workspace_id="ws_1", limit=5)
+        assert len(hits) == 1
+        assert hits[0]["citation"] == "[Source: HB00073.pdf, chunk 1]"
+
+        # Mute hides from search
+        toggled = await kb.toggle_doc(gdocs[0]["id"], False)
+        assert toggled is not None and toggled["enabled"] == 0
+        assert await kb.search("artificial intelligence Philippines", workspace_id="ws_1", limit=5) == []
+
+        # Re-enable restores search
+        await kb.toggle_doc(gdocs[0]["id"], True)
+        assert len(await kb.search("artificial intelligence Philippines", workspace_id="ws_1", limit=5)) == 1
+
+        # Delete removes from knowledge_base.db
+        assert await kb.delete_doc(gdocs[0]["id"]) is True
+        assert await kb.list_docs(scope_type="global") == []
+        assert await kb.delete_doc(gdocs[0]["id"]) is False
+    finally:
+        await db.close()
+
+
+def test_extract_sections_pdf_ocr_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import autobots.knowledge as knowledge_mod
+
+    class _FakePage:
+        def extract_text(self) -> str:
+            return ""
+
+    class _FakeReader:
+        def __init__(self, _stream):
+            self.pages = [_FakePage()]
+
+    called = {"ocr": 0}
+
+    def _fake_ocr(_raw: bytes, max_pages: int = 25, dpi: int = 180):
+        called["ocr"] += 1
+        return [("p.1 (OCR)", "Scanned contract text extracted via OCR.")]
+
+    import pypdf
+
+    monkeypatch.setattr(pypdf, "PdfReader", _FakeReader)
+    monkeypatch.setattr(knowledge_mod, "_ocr_pdf_bytes", _fake_ocr)
+
+    sections = knowledge_mod.extract_sections("scan.pdf", b"%PDF-1.4 fake", "application/pdf")
+    assert called["ocr"] == 1
+    assert sections == [("p.1 (OCR)", "Scanned contract text extracted via OCR.")]
