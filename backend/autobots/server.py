@@ -760,10 +760,12 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
                 "session_id": session_id or "",
                 "bot_id": "job-hunter",
                 "text": (
-                    f"🎯 Job Hunt Swarm started (`{run['id']}`) on 100% local Qwen3-4B!\n"
-                    "1. **@job-hunter** — Gmail dedup & LinkedIn alert triage\n"
-                    "2. **@browser-agent** — Live Chrome Easy Apply & External ATS autofill\n"
-                    "3. **@job-hunter** — Consolidated summary table\n\n"
+                    f"🎯 Job Hunt Swarm started (`{run['id']}`) on 100% local Qwen3-4B (5 stages)!\n"
+                    "1. **@job-hunter** — Gmail Dedup & LinkedIn Triage\n"
+                    "2. **@browser-agent** — LinkedIn Easy Apply Batch\n"
+                    "3. **@browser-agent** — External ATS Autofill & Keychain Login\n"
+                    "4. **@job-hunter** — Tracker Update (`applied_jobs.json`)\n"
+                    "5. **@job-hunter** — Executive Summary & 1-Tap Links\n\n"
                     "Watch live progress in the **Swarm** tab (and Telegram will also receive the final summary)."
                 ),
                 "model_used": "local/job-hunt-swarm",

@@ -453,14 +453,14 @@ Goal: {goal}"""
         source_chat_id: str = "",
         max_jobs: int = 5,
     ) -> dict[str, Any]:
-        """Launch the deterministic 3-stage 100% local-LLM Job Hunt Swarm (@job-hunter + @browser-agent)."""
+        """Launch the deterministic 5-stage 100% local-LLM Job Hunt Swarm (@job-hunter + @browser-agent)."""
         run_id = new_id("swarm")
         now = utc_now()
         clean_goal = (goal or "job hunt").strip()
         await self.db.execute(
             """
             INSERT INTO swarm_runs (id, goal, coordinator_bot_id, status, max_steps, max_workers, final_summary, source_channel, source_chat_id, created_at, completed_at)
-            VALUES (?, ?, 'job-hunter', 'running', 3, 2, '', ?, ?, ?, '')
+            VALUES (?, ?, 'job-hunter', 'running', 5, 2, '', ?, ?, ?, '')
             """,
             (run_id, clean_goal, source_channel, source_chat_id, now),
         )
@@ -469,10 +469,12 @@ Goal: {goal}"""
             "system",
             "launch",
             (
-                f"🎯 Job Hunt Swarm launched via {source_channel} (100% local LLM).\n"
-                "Stage 1: @job-hunter — Gmail dedup & LinkedIn alert triage\n"
-                "Stage 2: @browser-agent — Live Chrome Easy Apply & External ATS\n"
-                "Stage 3: @job-hunter — Consolidated summary & 1-tap links"
+                f"🎯 Job Hunt Swarm launched via {source_channel} (100% local LLM, 5 stages).\n"
+                "Stage 1: @job-hunter — Gmail Dedup & LinkedIn Triage\n"
+                "Stage 2: @browser-agent — LinkedIn Easy Apply Batch\n"
+                "Stage 3: @browser-agent — External ATS Autofill & Keychain Login\n"
+                "Stage 4: @job-hunter — Tracker Update (applied_jobs.json)\n"
+                "Stage 5: @job-hunter — Executive Summary & 1-Tap Links"
             ),
         )
         await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "running"})
@@ -511,18 +513,25 @@ Goal: {goal}"""
             jh_bot = self.bots.get_bot("job-hunter") or {"sandbox_dir": str(self.runner.cfg_mgr.home / "bots" / "job-hunter" / "workspace")}
             ba_bot = self.bots.get_bot("browser-agent") or {"sandbox_dir": str(self.runner.cfg_mgr.home / "bots" / "browser-agent" / "workspace")}
 
-            # Stage 1: @job-hunter — Gmail deep dedup & LinkedIn alert triage
-            t1_id = await self._create_stage_task(
-                run_id,
-                "job-hunter",
-                "Stage 1: Scout & Gmail Deduplicator",
-                "Scan Gmail confirmations/rejections, harvest LinkedIn alerts, filter strictly to Track 1 & Track 2 Senior Management+ roles.",
-            )
             jh_ctx = ToolExecutionContext(
                 bot_id="job-hunter",
                 session_id=f"{run_id}:stage1",
                 sandbox_dir=Path(jh_bot["sandbox_dir"]),
                 swarm_run_id=run_id,
+            )
+            ba_ctx = ToolExecutionContext(
+                bot_id="browser-agent",
+                session_id=f"{run_id}:stage2",
+                sandbox_dir=Path(ba_bot["sandbox_dir"]),
+                swarm_run_id=run_id,
+            )
+
+            # Stage 1: @job-hunter — Gmail Dedup & LinkedIn Triage
+            t1_id = await self._create_stage_task(
+                run_id,
+                "job-hunter",
+                "Stage 1: Gmail Dedup & LinkedIn Triage",
+                "Scan Gmail confirmations/rejections, harvest LinkedIn alerts, filter strictly to Track 1 & Track 2 Senior Management+ roles.",
             )
             s1_stat, s1_out = await self.runner.tools.execute(
                 "job_hunt_routine",
@@ -533,13 +542,13 @@ Goal: {goal}"""
                 run_id,
                 t1_id,
                 "job-hunter",
-                "Stage 1: Scout & Gmail Deduplicator",
+                "Stage 1: Gmail Dedup & LinkedIn Triage",
                 "completed" if s1_stat == "ok" else "failed",
                 s1_out,
                 "deterministic+local",
             )
 
-            # Extract shortlisted LinkedIn job URLs
+            # Extract shortlisted LinkedIn job URLs (up to max_jobs, default 5)
             urls: list[str] = []
             for m in re.findall(r"https://www\.linkedin\.com/jobs/view/\d+/?", s1_out):
                 if m not in urls:
@@ -547,103 +556,216 @@ Goal: {goal}"""
                 if len(urls) >= max_jobs:
                     break
 
-            # Stage 2: @browser-agent — Live Chrome Applier
+            submitted_records: list[dict[str, str]] = []
+            skipped_records: list[str] = []
+            external_queue: list[dict[str, str]] = []
+            paused_for_login = False
+            chrome_used = False
+
+            def _record_submission(job_url: str, out_text: str) -> None:
+                comp_m = re.search(r"^Company:\s*(.+)$", out_text or "", re.MULTILINE)
+                role_m = re.search(r"^Role:\s*(.+)$", out_text or "", re.MULTILINE)
+                ext_m = re.search(r"^External URL:\s*(\S+)", out_text or "", re.MULTILINE)
+                comp_val = comp_m.group(1).strip() if comp_m else ""
+                role_val = role_m.group(1).strip() if role_m else ""
+                if comp_val and role_val:
+                    submitted_records.append(
+                        {
+                            "company": comp_val,
+                            "role": role_val,
+                            "url": ext_m.group(1).strip() if ext_m else job_url,
+                        }
+                    )
+
+            # Stage 2: @browser-agent — LinkedIn Easy Apply Batch
             t2_id = await self._create_stage_task(
                 run_id,
                 "browser-agent",
-                "Stage 2: Live Chrome Applier",
-                f"Open up to {len(urls)} shortlisted role(s) in harnessed Chrome for Easy Apply / External ATS autofill.",
-            )
-            ba_ctx = ToolExecutionContext(
-                bot_id="browser-agent",
-                session_id=f"{run_id}:stage2",
-                sandbox_dir=Path(ba_bot["sandbox_dir"]),
-                swarm_run_id=run_id,
+                "Stage 2: LinkedIn Easy Apply Batch",
+                f"Inspect up to {len(urls)} shortlisted role(s) on LinkedIn; apply Easy Apply roles (2-step approval) and queue external ATS roles for Stage 3.",
             )
             stage2_lines: list[str] = []
-            paused_for_login = False
             if not urls:
-                stage2_lines.append("No new qualifying job URLs found to open in Chrome.")
+                stage2_lines.append("No new qualifying job URLs found to inspect in Chrome.")
             else:
+                chrome_used = True
                 for idx, u in enumerate(urls, 1):
-                    # Two-step submit flow inside web_browser_agent: autofill first,
-                    # and trigger Telegram/UI approval ONLY when status == "ready_to_submit".
-                    b_stat, b_out = await self.runner.tools.execute(
+                    _, ex_out = await self.runner.tools.execute(
                         "web_browser_agent",
-                        {"action": "apply_job_url", "url": u, "auto_submit": True},
+                        {"action": "extract_job", "url": u},
                         ba_ctx,
                     )
-                    stage2_lines.append(f"### Role {idx}: {u}\n{b_out}")
-                    low_out = (b_out or "").lower()
-                    # Auto-log confirmed submissions to applied_jobs.json
-                    if "✅ application submitted." in low_out:
-                        comp_m = re.search(r"^Company:\s*(.+)$", b_out or "", re.MULTILINE)
-                        role_m = re.search(r"^Role:\s*(.+)$", b_out or "", re.MULTILINE)
-                        ext_m = re.search(r"^External URL:\s*(\S+)", b_out or "", re.MULTILINE)
-                        comp_val = (comp_m.group(1).strip() if comp_m else "")
-                        role_val = (role_m.group(1).strip() if role_m else "")
-                        if comp_val and role_val:
-                            await self.runner.tools.execute(
-                                "job_hunt_routine",
-                                {
-                                    "action": "log_application",
-                                    "company": comp_val,
-                                    "role": role_val,
-                                    "url": (ext_m.group(1).strip() if ext_m else u),
-                                    "status": "Submitted",
-                                    "notes": f"Submitted via Job Hunt Swarm ({run_id})",
-                                },
-                                jh_ctx,
-                            )
-                    # Only abort Stage 2 early on a LinkedIn-wide authwall/login gate,
-                    # NOT on individual external portal login walls.
-                    if any(
-                        tok in low_out
-                        for tok in (
-                            "linkedin.com/authwall",
-                            "linkedin.com/login",
-                            "linkedin.com/checkpoint",
-                        )
-                    ):
+                    ex_low = (ex_out or "").lower()
+                    comp_m = re.search(r"^Company:\s*(.+)$", ex_out or "", re.MULTILINE)
+                    role_m = re.search(r"^Role:\s*(.+)$", ex_out or "", re.MULTILINE)
+                    comp_lbl = comp_m.group(1).strip() if comp_m else "(unknown)"
+                    role_lbl = role_m.group(1).strip() if role_m else "(see listing)"
+
+                    if any(tok in ex_low for tok in ("linkedin.com/authwall", "linkedin.com/login", "linkedin.com/checkpoint")):
                         paused_for_login = True
-                        stage2_lines.append("Paused Stage 2 immediately because LinkedIn itself requires login. Sign in once in the visible Chrome window.")
+                        stage2_lines.append(
+                            f"### Role {idx}: {u}\nPaused Stage 2 immediately because LinkedIn itself requires login. Sign in once in the visible Chrome window."
+                        )
                         break
-                if not paused_for_login:
-                    await self.runner.tools.execute("web_browser_agent", {"action": "close"}, ba_ctx)
-                    stage2_lines.append("Chrome closed cleanly to free 8 GB M2 RAM.")
-                else:
-                    stage2_lines.append("Chrome left open (auto-closes after 10 min idle) so you can sign in right now.")
+
+                    if "| closed" in ex_low:
+                        skipped_records.append(f"{comp_lbl} — {role_lbl} (closed)")
+                        stage2_lines.append(f"### Role {idx}: {comp_lbl} — {role_lbl}\nURL: {u}\nStatus: closed (skipped)")
+                        continue
+
+                    if "| already_applied" in ex_low:
+                        skipped_records.append(f"{comp_lbl} — {role_lbl} (already_applied)")
+                        stage2_lines.append(f"### Role {idx}: {comp_lbl} — {role_lbl}\nURL: {u}\nStatus: already_applied (skipped)")
+                        continue
+
+                    if "easy apply=true" in ex_low:
+                        _, b_out = await self.runner.tools.execute(
+                            "web_browser_agent",
+                            {"action": "apply_job_url", "url": u, "auto_submit": True},
+                            ba_ctx,
+                        )
+                        stage2_lines.append(f"### Role {idx} (Easy Apply): {comp_lbl} — {role_lbl}\n{b_out}")
+                        if "✅ application submitted." in (b_out or "").lower():
+                            _record_submission(u, b_out)
+                    else:
+                        external_queue.append({"url": u, "company": comp_lbl, "role": role_lbl})
+                        stage2_lines.append(
+                            f"### Role {idx}: {comp_lbl} — {role_lbl}\nURL: {u}\nStatus: Queued for Stage 3 (External ATS)"
+                        )
 
             s2_text = "\n\n".join(stage2_lines)
             await self._finish_stage_task(
                 run_id,
                 t2_id,
                 "browser-agent",
-                "Stage 2: Live Chrome Applier",
+                "Stage 2: LinkedIn Easy Apply Batch",
                 "completed",
                 s2_text,
                 "browser_bridge+harness",
             )
 
-            # Stage 3: @job-hunter — 100% Local Qwen3-4B Final Synthesis
+            # Stage 3: @browser-agent — External ATS Autofill & Keychain Login
             t3_id = await self._create_stage_task(
                 run_id,
+                "browser-agent",
+                "Stage 3: External ATS Autofill & Keychain Login",
+                f"Process {len(external_queue)} queued external ATS role(s) with redirect unwrap, blind Keychain login, resume upload & 2-step approval.",
+            )
+            stage3_lines: list[str] = []
+            try:
+                if paused_for_login:
+                    stage3_lines.append("Skipped — paused for LinkedIn login in the visible Chrome window.")
+                elif not external_queue:
+                    stage3_lines.append("No external ATS roles queued from Stage 2.")
+                else:
+                    ba_ctx3 = ToolExecutionContext(
+                        bot_id="browser-agent",
+                        session_id=f"{run_id}:stage3",
+                        sandbox_dir=Path(ba_bot["sandbox_dir"]),
+                        swarm_run_id=run_id,
+                    )
+                    for idx, item in enumerate(external_queue, 1):
+                        _, b_out = await self.runner.tools.execute(
+                            "web_browser_agent",
+                            {"action": "apply_job_url", "url": item["url"], "auto_submit": True},
+                            ba_ctx3,
+                        )
+                        stage3_lines.append(
+                            f"### External {idx}: {item['company']} — {item['role']} ({item['url']})\n{b_out}"
+                        )
+                        if "✅ application submitted." in (b_out or "").lower():
+                            _record_submission(item["url"], b_out)
+            finally:
+                if chrome_used and not paused_for_login:
+                    await self.runner.tools.execute("web_browser_agent", {"action": "close"}, ba_ctx)
+                    stage3_lines.append("Chrome closed cleanly to free 8 GB M2 RAM.")
+                elif paused_for_login:
+                    stage3_lines.append("Chrome left open (auto-closes after 10 min idle) so you can sign in right now.")
+
+            s3_text = "\n\n".join(stage3_lines)
+            await self._finish_stage_task(
+                run_id,
+                t3_id,
+                "browser-agent",
+                "Stage 3: External ATS Autofill & Keychain Login",
+                "completed",
+                s3_text,
+                "browser_bridge+vault",
+            )
+
+            # Stage 4: @job-hunter — Tracker Update (applied_jobs.json)
+            t4_id = await self._create_stage_task(
+                run_id,
                 "job-hunter",
-                "Stage 3: Swarm Synthesis",
-                "Synthesize Stage 1 triage and Stage 2 browser status into one concise executive Markdown table.",
+                "Stage 4: Tracker Update (applied_jobs.json)",
+                "Log confirmed submissions into applied_jobs.json and summarize tracker counts.",
+            )
+            jh_ctx4 = ToolExecutionContext(
+                bot_id="job-hunter",
+                session_id=f"{run_id}:stage4",
+                sandbox_dir=Path(jh_bot["sandbox_dir"]),
+                swarm_run_id=run_id,
+            )
+            stage4_lines: list[str] = [
+                f"- Newly Submitted & Logged: {len(submitted_records)}",
+                f"- Skipped (Closed / Already Applied): {len(skipped_records)}",
+                f"- External ATS Processed: {len(external_queue) if not paused_for_login else 0}",
+            ]
+            for rec in submitted_records:
+                await self.runner.tools.execute(
+                    "job_hunt_routine",
+                    {
+                        "action": "log_application",
+                        "company": rec["company"],
+                        "role": rec["role"],
+                        "url": rec["url"],
+                        "status": "Submitted",
+                        "notes": f"Submitted via Job Hunt Swarm ({run_id})",
+                    },
+                    jh_ctx4,
+                )
+                stage4_lines.append(f"  - Logged: {rec['company']} — {rec['role']} ({rec['url']})")
+            for sk in skipped_records:
+                stage4_lines.append(f"  - Skipped: {sk}")
+            try:
+                _, tr_out = await self.runner.tools.execute("job_tracker_status", {}, jh_ctx4)
+                if tr_out:
+                    stage4_lines.append("\n" + tr_out[:1200])
+            except Exception:
+                pass
+            s4_text = "\n".join(stage4_lines)
+            await self._finish_stage_task(
+                run_id,
+                t4_id,
+                "job-hunter",
+                "Stage 4: Tracker Update (applied_jobs.json)",
+                "completed",
+                s4_text,
+                "deterministic",
+            )
+
+            # Stage 5: @job-hunter — Executive Summary & 1-Tap Links (100% Local Qwen3-4B)
+            t5_id = await self._create_stage_task(
+                run_id,
+                "job-hunter",
+                "Stage 5: Executive Summary & 1-Tap Links",
+                "Synthesize Stages 1–4 into one concise executive Markdown table.",
             )
             synth_prompt = (
-                f"Produce ONE concise, mobile-friendly Markdown executive summary for the user.\n"
+                f"Produce ONE concise, mobile-friendly Markdown executive summary for Dr. Timothy Tok.\n"
                 f"Trigger: {goal}\n"
                 "Include:\n"
                 "- Gmail dedup & filter counts from Stage 1\n"
-                "- Exact per-role Stage 2 status copied faithfully from Stage 2 Output (e.g., submitted, ready_to_submit, needs_required_fields, external_login_required, external_opened, closed, already_applied, excluded_employer, extracted_only)\n"
-                "- NEVER write 'Login/CAPTCHA encountered' unless Stage 2 Output literally contains 'HUMAN_ACTION_REQUIRED'\n"
-                "- Markdown table of shortlisted roles with exact Company, Role, Status, and exact LinkedIn / External URLs copied verbatim\n"
+                "- Exact per-role status from Stage 2 (Easy Apply) and Stage 3 (External ATS): submitted, ready_to_submit, needs_required_fields, external_login_required, external_opened, closed, already_applied, excluded_employer, extracted_only\n"
+                "- NEVER write 'Login/CAPTCHA encountered' unless Stage 2/3 literally contains 'HUMAN_ACTION_REQUIRED'\n"
+                "- Tracker counts from Stage 4\n"
+                "- Markdown table of shortlisted roles with exact Company, Role, Stage/Status, and exact LinkedIn / External URLs copied verbatim\n"
                 "- The exact Google Drive Resume PDF link from Stage 1\n"
                 "Do NOT invent any roles, companies, statuses, or URLs.\n\n"
-                f"## Stage 1 Output\n{s1_out[:4000]}\n\n"
-                f"## Stage 2 Output\n{s2_text[:3500]}"
+                f"## Stage 1 (Triage)\n{s1_out[:3000]}\n\n"
+                f"## Stage 2 (LinkedIn Easy Apply)\n{s2_text[:2200]}\n\n"
+                f"## Stage 3 (External ATS)\n{s3_text[:2500]}\n\n"
+                f"## Stage 4 (Tracker)\n{s4_text[:1000]}"
             )
             try:
                 llm_resp = await self.router.chat(
@@ -655,17 +777,17 @@ Goal: {goal}"""
                     policy="local",
                     gemini_tier="flash",
                 )
-                summary = (llm_resp.text or "").strip() or f"{s1_out}\n\n{s2_text}"
+                summary = (llm_resp.text or "").strip() or f"{s1_out}\n\n{s2_text}\n\n{s3_text}\n\n{s4_text}"
                 model_used = llm_resp.model_used or "local"
             except Exception as exc:
-                summary = f"{s1_out}\n\n---\n\n{s2_text}\n\n*(Local synthesis fallback: {exc})*"
+                summary = f"{s1_out}\n\n---\n\n{s2_text}\n\n---\n\n{s3_text}\n\n---\n\n{s4_text}\n\n*(Local synthesis fallback: {exc})*"
                 model_used = "local-fallback"
 
             await self._finish_stage_task(
                 run_id,
-                t3_id,
+                t5_id,
                 "job-hunter",
-                "Stage 3: Swarm Synthesis",
+                "Stage 5: Executive Summary & 1-Tap Links",
                 "completed",
                 summary,
                 model_used,

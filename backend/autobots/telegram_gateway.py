@@ -407,7 +407,7 @@ class TelegramGateway:
             "• /swarm <goal> — Launch multi-agent Coordinator + Workers\n"
             "• /swarm_status [run_id] — Inspect swarm runs\n"
             "• /swarm_stop <run_id> — Stop a running swarm\n"
-            "• /jobhunt — Launch 3-stage local Job Hunt Swarm (or just type 'job hunt')\n"
+            "• /jobhunt — Launch 5-stage local Job Hunt Swarm (or just type 'job hunt')\n"
             "• /delegate <bot_id> <task> — Direct task handoff\n"
             "• /memory <query> — Search persistent FTS5 memory\n"
             "• /skills — List enabled curated & custom skills\n"
@@ -812,10 +812,12 @@ class TelegramGateway:
                 source_chat_id=str(chat.id),
             )
             await msg.reply_text(
-                f"🎯 Job Hunt Swarm launched ({run['id']}) on 100% local Qwen3-4B:\n"
-                "1. @job-hunter — Gmail dedup & LinkedIn triage\n"
-                "2. @browser-agent — Chrome Easy Apply & External ATS\n"
-                "3. Summary & 1-tap links on completion."
+                f"🎯 Job Hunt Swarm launched ({run['id']}) on 100% local Qwen3-4B (5 stages):\n"
+                "1. @job-hunter — Gmail Dedup & LinkedIn Triage\n"
+                "2. @browser-agent — LinkedIn Easy Apply Batch\n"
+                "3. @browser-agent — External ATS Autofill & Keychain Login\n"
+                "4. @job-hunter — Tracker Update (applied_jobs.json)\n"
+                "5. @job-hunter — Executive Summary & 1-Tap Links"
             )
         except Exception as exc:
             await msg.reply_text(f"Error launching Job Hunt Swarm: {exc}")
@@ -1102,10 +1104,12 @@ class TelegramGateway:
                     source_chat_id=str(chat.id),
                 )
                 await msg.reply_text(
-                    f"🎯 Job Hunt Swarm launched ({run['id']}) on 100% local Qwen3-4B:\n"
-                    "1. @job-hunter — Gmail dedup & LinkedIn triage\n"
-                    "2. @browser-agent — Chrome Easy Apply & External ATS\n"
-                    "3. Summary & 1-tap links on completion."
+                    f"🎯 Job Hunt Swarm launched ({run['id']}) on 100% local Qwen3-4B (5 stages):\n"
+                    "1. @job-hunter — Gmail Dedup & LinkedIn Triage\n"
+                    "2. @browser-agent — LinkedIn Easy Apply Batch\n"
+                    "3. @browser-agent — External ATS Autofill & Keychain Login\n"
+                    "4. @job-hunter — Tracker Update (applied_jobs.json)\n"
+                    "5. @job-hunter — Executive Summary & 1-Tap Links"
                 )
             except Exception as exc:
                 await msg.reply_text(f"Error launching Job Hunt Swarm: {exc}")
