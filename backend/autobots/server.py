@@ -1465,6 +1465,9 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
             candidate = dist_dir / full_path
             if full_path and candidate.is_file():
                 return FileResponse(candidate)
-            return FileResponse(dist_dir / "index.html")
+            return FileResponse(
+                dist_dir / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
 
     return app

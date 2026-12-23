@@ -1043,7 +1043,14 @@ class ToolRegistry:
             results: list[str] = []
             seen_urls: set[str] = set()
 
-            def _parse_rss(xml_text: str, limit: int) -> None:
+            stop_tokens = {
+                "the", "and", "for", "with", "best", "how", "what", "from",
+                "that", "this", "into", "about", "using", "please", "want",
+                "create", "recommend",
+            }
+            q_tokens = [t for t in re.findall(r"[a-z0-9]{3,}", q.lower()) if t not in stop_tokens]
+
+            def _parse_rss(xml_text: str, limit: int, require_match: bool = False) -> None:
                 try:
                     root = ET.fromstring(xml_text)
                 except Exception:
@@ -1058,6 +1065,10 @@ class ToolRegistry:
                     pub = (item.findtext("pubDate") or "").strip()
                     if not title or href in seen_urls:
                         continue
+                    if require_match and q_tokens:
+                        hay = f"{title} {desc} {href}".lower()
+                        if not any(tok in hay for tok in q_tokens):
+                            continue
                     seen_urls.add(href)
                     tail = f"{desc} ({pub})" if desc and pub else (desc or pub)
                     results.append(f"{len(results)+1}. {title}\n   URL: {href}\n   {tail}".strip())
@@ -1071,7 +1082,7 @@ class ToolRegistry:
                         headers={"User-Agent": _BROWSER_UA},
                     )
                     if bing_resp.status_code == 200:
-                        _parse_rss(bing_resp.text, max_res)
+                        _parse_rss(bing_resp.text, max_res, require_match=True)
                 except Exception:
                     pass
 

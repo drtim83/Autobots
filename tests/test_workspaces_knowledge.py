@@ -1098,3 +1098,121 @@ async def test_self_upgrade_tool_dispatch_and_approval_gate(tmp_home: Path) -> N
         assert sample.read_text(encoding="utf-8") == "X = 1\n"
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_synthesizes_final_answer_when_max_iterations_hit(tmp_home: Path) -> None:
+    from autobots.llm_router import ToolCallRequest
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "synth.db")
+    await db.connect()
+    try:
+        hub = WSHub()
+        bots = BotRegistry(cfg)
+        skills = CuratedSkillManager(cfg)
+        approvals = ApprovalManager(db, hub)
+        router = LLMRouter(cfg, LlamaManager(cfg))
+        mem = MemoryManager(db, router)
+        tools = ToolRegistry(cfg, db, mem, approvals)
+        runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, hub)
+
+        calls = {"tool_mode": 0, "synth_mode": 0}
+
+        async def _fake_chat(messages, tools=None, **_kw):
+            if tools:
+                calls["tool_mode"] += 1
+                return LLMResponse(
+                    text="",
+                    model_used="qwen3-4b",
+                    provider="local",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"tc_{calls['tool_mode']}",
+                            name="memory_recall",
+                            arguments={"query": f"red team {calls['tool_mode']}"},
+                        )
+                    ],
+                )
+            calls["synth_mode"] += 1
+            return LLMResponse(
+                text="Here is a structured recommendation for building a red-teaming agent.",
+                model_used="qwen3-4b",
+                provider="local",
+                tool_calls=[],
+            )
+
+        router.chat = _fake_chat  # type: ignore[method-assign]
+        res = await runner.run_turn(
+            bot_id="optimus",
+            user_message="i want to create a red teaming agent. please recommend",
+            policy_override="local",
+            max_iterations=8,
+        )
+        assert calls["tool_mode"] == 4
+        assert calls["synth_mode"] == 1
+        assert "Reached maximum tool iterations" not in res["text"]
+        assert "red-teaming agent" in res["text"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_web_search_filters_unrelated_bing_rss_spam(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    bing_spam = """<?xml version="1.0" encoding="utf-8" ?>
+    <rss version="2.0"><channel>
+      <item><title>Verify your YouTube account - Google Help</title><link>https://support.google.com/youtube/answer/171664</link><description>Verify your channel with a phone number.</description></item>
+      <item><title>Windows File Recovery Guide</title><link>https://www.tenforums.com/recovery</link><description>Recover deleted files in Windows 10.</description></item>
+    </channel></rss>"""
+
+    gnews_good = """<?xml version="1.0" encoding="utf-8" ?>
+    <rss version="2.0"><channel>
+      <item><title>NIST AI Red Teaming Framework Guide</title><link>https://example.org/nist-red-team</link><description>Best practices for AI red teaming.</description></item>
+    </channel></rss>"""
+
+    class FakeResp:
+        def __init__(self, txt: str) -> None:
+            self.status_code = 200
+            self.text = txt
+
+    class FakeClient:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+        async def get(self, url: str, **_kw):
+            if "bing.com" in url:
+                return FakeResp(bing_spam)
+            return FakeResp(gnews_good)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "ws_filter.db")
+    await db.connect()
+    try:
+        hub = WSHub()
+        approvals = ApprovalManager(db, hub)
+        mem = MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg)))
+        reg = ToolRegistry(cfg, db, mem, approvals)
+        ctx = ToolExecutionContext(bot_id="optimus", session_id="s_1", sandbox_dir=tmp_home)
+        status, out = await reg.execute(
+            "web_search",
+            {"query": "AI red teaming frameworks NIST", "max_results": 3},
+            ctx,
+        )
+        assert status == "ok"
+        assert "YouTube" not in out
+        assert "Windows File Recovery" not in out
+        assert "NIST AI Red Teaming Framework Guide" in out
+    finally:
+        await db.close()

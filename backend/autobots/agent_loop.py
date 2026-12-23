@@ -108,6 +108,7 @@ class AgentRunner:
                 " Mac storage cleanups are DISABLED: never run rm or find -exec rm, and never delegate to @wreckgar; tell the user cleanups must be done manually."
                 " To index, ingest, or learn documents (including the whole Mac ~/Downloads folder), call local_kb(action='index', query='downloads' | '<filename>') and answer questions with local_kb(action='search')."
                 " This server is a cloud VM: NEVER use shell_exec, file_search, or pdf_triage on /Users or ~/Downloads — the Mac is reached only through Mac tools and local_kb."
+                " For advisory, brainstorming, or architectural recommendation questions, answer directly from your knowledge (or at most 1–2 focused searches/KB lookups) instead of looping through repeated web searches."
             )
 
         if channel == "telegram":
@@ -354,7 +355,12 @@ class AgentRunner:
         model_used = ""
         provider_used = ""
 
-        for _step in range(max_iterations):
+        effective_max = (
+            min(max_iterations, 4)
+            if (policy == "local" or self.cfg_mgr.config.lock_local_llm)
+            else max_iterations
+        )
+        for _step in range(effective_max):
             resp = await self.router.chat(
                 messages=llm_messages,
                 tools=tool_schemas if not is_heartbeat else [],
@@ -461,11 +467,41 @@ class AgentRunner:
             if break_outer:
                 break
         else:
-            summary_lines = [
-                f"• {entry['tool']} [{entry['status']}]: {str(entry['output'])[:250]}"
-                for entry in tool_trace[-3:]
+            synth_messages = list(llm_messages) + [
+                {
+                    "role": "user",
+                    "content": (
+                        "You have reached the tool call limit for this turn. Do NOT call any more tools. "
+                        "Provide a clear, structured, helpful final answer to the user's request right now "
+                        "using your knowledge and any relevant findings from the tool outputs above."
+                    ),
+                }
             ]
-            final_text = "Reached maximum tool iterations. Summary of last actions:\n" + "\n".join(summary_lines)
+            synth_text = ""
+            try:
+                synth = await self.router.chat(
+                    messages=synth_messages,
+                    tools=[],
+                    policy=policy,
+                    gemini_tier=gemini_tier,
+                    has_media=False,
+                    is_heartbeat=is_heartbeat,
+                )
+                synth_text = (synth.text or "").strip()
+                if synth_text:
+                    model_used = synth.model_used or model_used
+                    provider_used = synth.provider or provider_used
+            except Exception:
+                synth_text = ""
+
+            if synth_text:
+                final_text = synth_text
+            else:
+                summary_lines = [
+                    f"• {entry['tool']} [{entry['status']}]: {str(entry['output'])[:250]}"
+                    for entry in tool_trace[-3:]
+                ]
+                final_text = "Reached maximum tool iterations. Summary of last actions:\n" + "\n".join(summary_lines)
 
         cleaned_text, inline_att = extract_attachments(final_text)
         for att in inline_att:
