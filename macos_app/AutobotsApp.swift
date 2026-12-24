@@ -179,6 +179,20 @@ final class NativeMacBridge {
             let appName = resolved.name.isEmpty ? rawName : resolved.name
             let appPath = resolved.path
 
+            if isBlockedSelfContainmentApp(rawName, rawPath) || isBlockedSelfContainmentApp(appName, appPath) {
+                sendJSON(
+                    clientFD,
+                    status: 403,
+                    reason: "Forbidden",
+                    payload: [
+                        "ok": false,
+                        "error": "blocked_antigravity",
+                        "detail": "Autobots is self-contained and cannot open or interact with Antigravity.",
+                    ]
+                )
+                return
+            }
+
             let target = appPath.isEmpty ? appName : appPath
             let openProc = Process()
             openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -288,6 +302,20 @@ final class NativeMacBridge {
             let resolved = rawPath.isEmpty ? resolveMacApp(rawName) : (name: rawName, path: rawPath)
             let appName = resolved.name.isEmpty ? rawName : resolved.name
             let appPath = resolved.path
+
+            if isBlockedSelfContainmentApp(rawName, rawPath) || isBlockedSelfContainmentApp(appName, appPath) {
+                sendJSON(
+                    clientFD,
+                    status: 403,
+                    reason: "Forbidden",
+                    payload: [
+                        "ok": false,
+                        "error": "blocked_antigravity",
+                        "detail": "Autobots is self-contained and cannot open or interact with Antigravity.",
+                    ]
+                )
+                return
+            }
 
             let openProc = Process()
             openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -803,6 +831,12 @@ final class NativeMacBridge {
             }
         }
         return result
+    }
+
+    private func isBlockedSelfContainmentApp(_ name: String, _ path: String) -> Bool {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let p = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return n.contains("antigravity") || p.contains("antigravity") || n == "agy" || n == "agy.app"
     }
 
     private func resolveMacApp(_ rawName: String) -> (name: String, path: String) {

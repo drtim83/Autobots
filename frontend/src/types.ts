@@ -137,6 +137,45 @@ export interface SkillItem {
   path: string;
 }
 
+export type DagNodeType = 'trigger' | 'agent' | 'tool' | 'condition' | 'merge';
+
+export interface DagNode {
+  id: string;
+  label: string;
+  type: DagNodeType;
+  bot_id: string;
+  instruction: string;
+  tool_name: string;
+  tool_args: Record<string, unknown>;
+  model_policy: string;
+  condition_expr: string;
+  max_iterations?: number;
+  position: { x: number; y: number };
+  n8n_meta?: Record<string, unknown>;
+}
+
+export interface DagEdge {
+  id: string;
+  source: string;
+  target: string;
+  label?: string;
+  condition?: '' | 'true' | 'false';
+}
+
+export interface SwarmWorkflow {
+  id: string;
+  name: string;
+  description: string;
+  coordinator_bot_id: string;
+  nodes: DagNode[];
+  edges: DagEdge[];
+  is_template: boolean;
+  source_format: string;
+  schedules?: CronJob[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface SwarmRun {
   id: string;
   goal: string;
@@ -146,6 +185,8 @@ export interface SwarmRun {
   max_workers: number;
   final_summary: string;
   source_channel: string;
+  workflow_id?: string;
+  dag?: { nodes: DagNode[]; edges: DagEdge[] } | null;
   created_at: string;
   completed_at: string;
   tasks?: SwarmTask[];
@@ -161,6 +202,15 @@ export interface SwarmTask {
   status: string;
   result: string;
   model_used: string;
+  node_id?: string;
+  depends_on?: string[];
+  step_type?: DagNodeType | string;
+  tool_name?: string;
+  tool_args?: Record<string, unknown>;
+  model_policy?: string;
+  condition_expr?: string;
+  position_x?: number;
+  position_y?: number;
 }
 
 export interface SwarmMessage {
@@ -203,6 +253,8 @@ export interface CronJob {
   last_run_at: string;
   next_run_at: string;
   last_result: string;
+  target_type?: 'bot' | 'swarm_workflow';
+  workflow_id?: string;
 }
 
 export interface WorkspaceFolder {

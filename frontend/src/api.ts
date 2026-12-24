@@ -72,6 +72,71 @@ export const api = {
       body: JSON.stringify({ kind, arg }),
     }),
   stopSwarm: (id: string) => req<import('./types').SwarmRun>(`/api/swarm/${id}/stop`, { method: 'POST' }),
+  listSwarmWorkflows: () => req<{ workflows: import('./types').SwarmWorkflow[] }>('/api/swarm/workflows'),
+  getSwarmWorkflow: (id: string) => req<import('./types').SwarmWorkflow>(`/api/swarm/workflows/${id}`),
+  createSwarmWorkflow: (body: {
+    name: string;
+    description?: string;
+    coordinator_bot_id?: string;
+    nodes?: import('./types').DagNode[];
+    edges?: import('./types').DagEdge[];
+    source_format?: string;
+  }) => req<import('./types').SwarmWorkflow>('/api/swarm/workflows', { method: 'POST', body: JSON.stringify(body) }),
+  updateSwarmWorkflow: (
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      coordinator_bot_id?: string;
+      nodes?: import('./types').DagNode[];
+      edges?: import('./types').DagEdge[];
+    },
+  ) => req<import('./types').SwarmWorkflow>(`/api/swarm/workflows/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteSwarmWorkflow: (id: string) => req<{ deleted: string }>(`/api/swarm/workflows/${id}`, { method: 'DELETE' }),
+  duplicateSwarmWorkflow: (id: string, name?: string) =>
+    req<import('./types').SwarmWorkflow>(`/api/swarm/workflows/${id}/duplicate`, {
+      method: 'POST',
+      body: JSON.stringify({ name: name || '' }),
+    }),
+  resetSwarmTemplate: (id: string) =>
+    req<import('./types').SwarmWorkflow>(`/api/swarm/workflows/${id}/reset`, { method: 'POST' }),
+  importN8nWorkflow: (body: { workflow: Record<string, unknown>; default_bot_id?: string; save?: boolean }) =>
+    req<{
+      name: string;
+      description: string;
+      coordinator_bot_id: string;
+      nodes: import('./types').DagNode[];
+      edges: import('./types').DagEdge[];
+      suggested_cron: string;
+      warnings: string[];
+      workflow: import('./types').SwarmWorkflow | null;
+    }>('/api/swarm/workflows/import-n8n', { method: 'POST', body: JSON.stringify(body) }),
+  exportN8nWorkflow: (id: string) => req<Record<string, unknown>>(`/api/swarm/workflows/${id}/export-n8n`),
+  runSwarmWorkflow: (id: string, goal = '') =>
+    req<import('./types').SwarmRun>(`/api/swarm/workflows/${id}/run`, {
+      method: 'POST',
+      body: JSON.stringify({ goal }),
+    }),
+  updateSwarmTask: (
+    runId: string,
+    taskId: string,
+    body: {
+      worker_bot_id?: string;
+      role?: string;
+      instruction?: string;
+      step_type?: string;
+      tool_name?: string;
+      tool_args?: Record<string, unknown>;
+      model_policy?: string;
+      condition_expr?: string;
+    },
+  ) =>
+    req<import('./types').SwarmRun>(`/api/swarm/${runId}/tasks/${taskId}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  rerunSwarmFromTask: (runId: string, taskId: string) =>
+    req<import('./types').SwarmRun>(`/api/swarm/${runId}/tasks/${taskId}/rerun`, { method: 'POST' }),
 
   listApprovals: (status?: string) => req<{ approvals: import('./types').ApprovalItem[] }>(`/api/approvals${status ? `?status=${status}` : ''}`),
   approve: (id: string) => req<import('./types').ApprovalItem>(`/api/approvals/${id}/approve`, { method: 'POST' }),
@@ -126,12 +191,35 @@ export const api = {
     req<import('./types').MemoryItem>('/api/memory', { method: 'POST', body: JSON.stringify(body) }),
   deleteMemory: (id: string) => req(`/api/memory/${id}`, { method: 'DELETE' }),
 
-  listCron: () => req<{ jobs: import('./types').CronJob[] }>('/api/cron'),
-  createCron: (body: { bot_id: string; name: string; cron_expr: string; prompt: string }) =>
-    req<import('./types').CronJob>('/api/cron', { method: 'POST', body: JSON.stringify(body) }),
+  listCron: (workflowId?: string) =>
+    req<{ jobs: import('./types').CronJob[] }>(
+      `/api/cron${workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}` : ''}`,
+    ),
+  createCron: (body: {
+    bot_id?: string;
+    name: string;
+    cron_expr: string;
+    prompt?: string;
+    target_type?: 'bot' | 'swarm_workflow';
+    workflow_id?: string;
+    enabled?: boolean;
+  }) => req<import('./types').CronJob>('/api/cron', { method: 'POST', body: JSON.stringify(body) }),
+  updateCron: (
+    id: string,
+    body: {
+      name?: string;
+      cron_expr?: string;
+      bot_id?: string;
+      prompt?: string;
+      enabled?: boolean;
+      target_type?: 'bot' | 'swarm_workflow';
+      workflow_id?: string;
+    },
+  ) => req<import('./types').CronJob>(`/api/cron/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   toggleCron: (id: string, enabled: boolean) =>
     req<import('./types').CronJob>(`/api/cron/${id}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }),
-  runCron: (id: string) => req(`/api/cron/${id}/run`, { method: 'POST' }),
+  runCron: (id: string) =>
+    req<{ job_id: string; run_id?: string; result: string }>(`/api/cron/${id}/run`, { method: 'POST' }),
   deleteCron: (id: string) => req(`/api/cron/${id}`, { method: 'DELETE' }),
 
   getSettings: () =>

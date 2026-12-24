@@ -84,6 +84,7 @@ class AppConfig(BaseModel):
     telegram_topic_map: dict[str, str] = Field(default_factory=dict)
     allowed_workspace_roots: list[str] = Field(default_factory=list)
     extra_model_dirs: list[str] = Field(default_factory=list)
+    trusted_custom_tools: list[str] = Field(default_factory=list)
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     setup_completed: bool = False
     keep_mac_awake: bool = False

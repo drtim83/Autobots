@@ -113,6 +113,19 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS swarm_workflows (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    coordinator_bot_id TEXT NOT NULL DEFAULT 'optimus',
+    nodes_json TEXT NOT NULL DEFAULT '[]',
+    edges_json TEXT NOT NULL DEFAULT '[]',
+    is_template INTEGER NOT NULL DEFAULT 0,
+    source_format TEXT NOT NULL DEFAULT 'autobots',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS swarm_runs (
     id TEXT PRIMARY KEY,
     goal TEXT NOT NULL,
@@ -279,11 +292,51 @@ class Database:
         self.db_path = db_path
         self._conn: aiosqlite.Connection | None = None
 
+    async def _ensure_columns(
+        self, table: str, columns: list[tuple[str, str]]
+    ) -> None:
+        rows = await self.fetchall(f"PRAGMA table_info({table})")
+        existing = {str(r.get("name", "")) for r in rows}
+        for col_name, col_spec in columns:
+            if col_name not in existing:
+                await self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {col_name} {col_spec}"
+                )
+
     async def connect(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self.db_path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        await self._ensure_columns(
+            "cron_jobs",
+            [
+                ("target_type", "TEXT NOT NULL DEFAULT 'bot'"),
+                ("workflow_id", "TEXT DEFAULT ''"),
+                ("workflow_inputs_json", "TEXT DEFAULT '{}'"),
+            ],
+        )
+        await self._ensure_columns(
+            "swarm_runs",
+            [
+                ("workflow_id", "TEXT DEFAULT ''"),
+                ("dag_json", "TEXT DEFAULT ''"),
+            ],
+        )
+        await self._ensure_columns(
+            "swarm_tasks",
+            [
+                ("node_id", "TEXT DEFAULT ''"),
+                ("depends_on_json", "TEXT DEFAULT '[]'"),
+                ("step_type", "TEXT DEFAULT 'agent'"),
+                ("tool_name", "TEXT DEFAULT ''"),
+                ("tool_args_json", "TEXT DEFAULT '{}'"),
+                ("model_policy", "TEXT DEFAULT ''"),
+                ("condition_expr", "TEXT DEFAULT ''"),
+                ("position_x", "REAL DEFAULT 0"),
+                ("position_y", "REAL DEFAULT 0"),
+            ],
+        )
         await self._conn.commit()
 
     async def close(self) -> None:

@@ -84,14 +84,16 @@ class ApprovalManager:
         row = await self.db.fetchone("SELECT * FROM approvals WHERE id = ?", (approval_id,))
         if not row:
             raise KeyError(f"Approval '{approval_id}' not found.")
+        if row.get("status") != "pending":
+            return row
         await self.db.execute(
-            "UPDATE approvals SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ?",
+            "UPDATE approvals SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'pending'",
             (status, resolved_by, now, approval_id),
         )
-        fut = self._waiters.get(approval_id)
-        if fut and not fut.done():
-            fut.set_result(approved)
         updated = await self.db.fetchone("SELECT * FROM approvals WHERE id = ?", (approval_id,))
+        fut = self._waiters.get(approval_id)
+        if fut and not fut.done() and updated and updated.get("status") == status:
+            fut.set_result(approved)
         await self.ws_hub.broadcast("approval_resolved", updated or {"id": approval_id, "status": status})
         return updated or {"id": approval_id, "status": status}
 

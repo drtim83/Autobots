@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -757,6 +757,7 @@ async def test_mac_type_in_app_accessibility_denied_breaks_loop(
     try:
         ws = WSHub()
         approvals = ApprovalManager(db, ws)
+        approvals.request_approval = AsyncMock(return_value=True)  # type: ignore[method-assign]
         bots = BotRegistry(cfg)
         skills = CuratedSkillManager(cfg)
         llama = LlamaManager(cfg)
@@ -780,7 +781,7 @@ async def test_mac_type_in_app_accessibility_denied_breaks_loop(
         monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
         ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=tmp_home)
         status, out = await tools.execute(
-            "mac_type_in_app", {"app_name": "Antigravity", "text": "Done"}, ctx
+            "mac_type_in_app", {"app_name": "Notes", "text": "Done"}, ctx
         )
         assert status == "denied"
         assert "Accessibility permission" in out
@@ -794,7 +795,7 @@ async def test_mac_type_in_app_accessibility_denied_breaks_loop(
             return LLMResponse(
                 text="",
                 tool_calls=[
-                    ToolCallRequest(id=f"tc_{call_count}", name="mac_type_in_app", arguments={"app_name": "Antigravity", "text": "Done"})
+                    ToolCallRequest(id=f"tc_{call_count}", name="mac_type_in_app", arguments={"app_name": "Notes", "text": "Done"})
                 ],
                 model_used="local",
                 provider="local",
@@ -802,7 +803,7 @@ async def test_mac_type_in_app_accessibility_denied_breaks_loop(
 
         router.chat = always_repeat_type  # type: ignore[method-assign]
         runner = AgentRunner(cfg, db, bots, skills, tools, mem, router, ws)
-        res = await runner.run_turn("optimus", "Type Done into Antigravity", max_iterations=8)
+        res = await runner.run_turn("optimus", "Type Done into Notes", max_iterations=8)
         assert call_count == 2
         assert "Reached maximum tool iterations" not in res["text"]
         assert "Accessibility permission" in res["text"]
@@ -983,14 +984,24 @@ async def test_mac_applescript_blocks_antigravity_and_raises_on_nonzero_exit(
         reg = ToolRegistry(cfg, db, MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))), approvals)
         ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=tmp_home)
 
-        # Antigravity AppleScript commands must be rejected BEFORE requesting approval
+        # Antigravity AppleScript commands (including activate) must be denied BEFORE requesting approval
         status, out = await reg.execute(
             "mac_applescript",
             {"script": 'tell application "Antigravity" to run command "oci status"'},
             ctx,
         )
-        assert status == "error"
-        assert "mac_type_in_app" in out
+        assert status == "denied"
+        assert "self-contained" in out.lower()
+        assert "mac_type_in_app" not in out
+        assert approval_calls == 0
+
+        status_act, out_act = await reg.execute(
+            "mac_applescript",
+            {"script": 'tell application "Antigravity" to activate'},
+            ctx,
+        )
+        assert status_act == "denied"
+        assert "self-contained" in out_act.lower()
         assert approval_calls == 0
 
         # Non-zero osascript exit on valid AppleScript must return status="error", not "ok"
@@ -1572,11 +1583,13 @@ async def test_mac_type_in_app_uses_native_bridge(tmp_home: Path, monkeypatch: p
     db = Database(tmp_home / "native_bridge_tools.db")
     await db.connect()
     try:
+        approvals = ApprovalManager(db, WSHub())
+        approvals.request_approval = AsyncMock(return_value=True)  # type: ignore[method-assign]
         reg = ToolRegistry(
             cfg,
             db,
             MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))),
-            ApprovalManager(db, WSHub()),
+            approvals,
         )
         ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=tmp_home)
         monkeypatch.setenv("AUTOBOTS_NATIVE_BRIDGE_URL", "http://127.0.0.1:8788")
@@ -1614,7 +1627,7 @@ async def test_mac_type_in_app_uses_native_bridge(tmp_home: Path, monkeypatch: p
 
         s, out = await reg.execute(
             "mac_type_in_app",
-            {"app_name": "Antigravity", "text": "hello world", "press_enter": True},
+            {"app_name": "Notes", "text": "hello world", "press_enter": True},
             ctx,
         )
         assert s == "ok"
@@ -1624,7 +1637,7 @@ async def test_mac_type_in_app_uses_native_bridge(tmp_home: Path, monkeypatch: p
 
         s2, out2 = await reg.execute(
             "mac_type_in_app",
-            {"app_name": "Antigravity", "text": "deny-me"},
+            {"app_name": "Notes", "text": "deny-me"},
             ctx,
         )
         assert s2 == "denied"
@@ -1654,11 +1667,12 @@ async def test_mac_relay_tools_screenshot_open_apps_and_offline(
     db = Database(tmp_home / "relay_tools.db")
     await db.connect()
     try:
+        approvals = ApprovalManager(db, WSHub())
         reg = ToolRegistry(
             cfg,
             db,
             MemoryManager(db, LLMRouter(cfg, LlamaManager(cfg))),
-            ApprovalManager(db, WSHub()),
+            approvals,
         )
         ws = tmp_home / "bot_ws"
         ctx = ToolExecutionContext(bot_id="optimus", session_id="s1", sandbox_dir=ws)
@@ -1694,8 +1708,8 @@ async def test_mac_relay_tools_screenshot_open_apps_and_offline(
                     200,
                     {
                         "ok": True,
-                        "installed": [{"name": "Antigravity IDE", "path": "/Applications/Antigravity IDE.app"}],
-                        "running": ["Antigravity IDE"],
+                        "installed": [{"name": "Notes", "path": "/System/Applications/Notes.app"}],
+                        "running": ["Notes"],
                     },
                 )
 
@@ -1706,7 +1720,7 @@ async def test_mac_relay_tools_screenshot_open_apps_and_offline(
                 if url.endswith("/open-app"):
                     return FakeResponse(
                         200,
-                        {"ok": True, "resolved_name": "Antigravity IDE", "resolved_path": "/Applications/Antigravity IDE.app"},
+                        {"ok": True, "resolved_name": "Notes", "resolved_path": "/System/Applications/Notes.app"},
                     )
                 if url.endswith("/screenshot"):
                     return FakeResponse(
@@ -1723,10 +1737,10 @@ async def test_mac_relay_tools_screenshot_open_apps_and_offline(
         monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
 
         s, out = await reg.execute("mac_list_apps", {}, ctx)
-        assert s == "ok" and "Antigravity IDE" in out
+        assert s == "ok" and "Notes" in out
 
-        s, out = await reg.execute("mac_open_app", {"app_name": "antigravity"}, ctx)
-        assert s == "ok" and "Opened 'Antigravity IDE'" in out
+        s, out = await reg.execute("mac_open_app", {"app_name": "notes"}, ctx)
+        assert s == "ok" and "Opened 'Notes'" in out
 
         s, out = await reg.execute("mac_screenshot", {}, ctx)
         assert s == "ok" and "[AUTOBOTS_IMAGE:" in out
@@ -1736,6 +1750,74 @@ async def test_mac_relay_tools_screenshot_open_apps_and_offline(
         offline_mode = True
         s, out = await reg.execute("mac_screenshot", {}, ctx)
         assert s == "ok" and "offline or asleep" in out
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_autobots_self_contained_blocks_antigravity(tmp_home: Path) -> None:
+    from autobots.agent_loop import AgentRunner
+    from autobots.approvals import ApprovalManager
+    from autobots.bot_registry import BotRegistry
+    from autobots.db import Database
+    from autobots.library.curated_tools import ToolExecutionContext, ToolRegistry
+    from autobots.memory import MemoryManager
+    from autobots.ws_hub import WSHub
+
+    cfg = ConfigManager(tmp_home)
+    db = Database(tmp_home / "self_contained.db")
+    await db.connect()
+    try:
+        ws = WSHub()
+        approvals = ApprovalManager(db, ws)
+        approval_calls = 0
+
+        async def track_approval(*_a, **_kw):
+            nonlocal approval_calls
+            approval_calls += 1
+            return True
+
+        approvals.request_approval = track_approval  # type: ignore[method-assign]
+        bots = BotRegistry(cfg)
+        skills = CuratedSkillManager(cfg)
+        router = LLMRouter(cfg, LlamaManager(cfg))
+        mem = MemoryManager(db, router)
+        reg = ToolRegistry(cfg, db, mem, approvals)
+        ctx = ToolExecutionContext(bot_id="optimus", session_id="sc1", sandbox_dir=tmp_home)
+
+        for app_name in ("Antigravity", "Antigravity IDE"):
+            s, out = await reg.execute("mac_open_app", {"app_name": app_name}, ctx)
+            assert s == "denied" and "self-contained" in out.lower()
+
+        s, out = await reg.execute(
+            "mac_type_in_app", {"app_name": "Antigravity", "text": "fix this"}, ctx
+        )
+        assert s == "denied" and "self-contained" in out.lower()
+
+        s, out = await reg.execute(
+            "mac_applescript", {"script": 'tell application "Antigravity" to activate'}, ctx
+        )
+        assert s == "denied" and "self-contained" in out.lower()
+
+        for bad_cmd in ("open -a Antigravity", "agy status"):
+            s, out = await reg.execute("shell_exec", {"command": bad_cmd}, ctx)
+            assert s == "denied" and "self-contained" in out.lower()
+
+        assert approval_calls == 0
+
+        # Ordinary command referencing a path containing 'antigravity' must NOT be blocked by policy
+        s_ok, out_ok = await reg.execute(
+            "shell_exec", {"command": "echo /tmp/.gemini/antigravity/scratch"}, ctx
+        )
+        assert s_ok == "ok" and "/tmp/.gemini/antigravity/scratch" in out_ok
+
+        # System prompt must enforce self-containment and never instruct calling Antigravity
+        runner = AgentRunner(cfg, db, bots, skills, reg, mem, router, ws)
+        optimus = bots.get_bot("optimus")
+        assert optimus is not None
+        sys_prompt = runner._build_system_prompt(optimus, [])
+        assert "self-contained" in sys_prompt.lower()
+        assert "mac_type_in_app(app_name='Antigravity'" not in sys_prompt
     finally:
         await db.close()
 

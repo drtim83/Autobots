@@ -61,7 +61,11 @@ export function App() {
             setDownloads((prev) => ({ ...prev, [msg.data.id]: msg.data }));
           } else if (msg.type?.startsWith('approval')) {
             api.listApprovals('pending').then((a) => setApprovals(a.approvals));
-          } else if (msg.type?.startsWith('swarm') || msg.type === 'workspace_message') {
+          } else if (
+            msg.type?.startsWith('swarm') ||
+            msg.type === 'workspace_message' ||
+            msg.type === 'cron_updated'
+          ) {
             setWsTick((t) => t + 1);
           }
         } catch {
@@ -214,7 +218,7 @@ export function App() {
         {nav === 'chat' && <ChatPage approvals={approvals} onRefreshApprovals={refreshGlobal} />}
         {nav === 'studio' && <LibraryStudioPage />}
         {nav === 'models' && <ModelsPage downloads={downloads} onRefreshGlobal={refreshGlobal} />}
-        {nav === 'memory' && <MemoryCronPage />}
+        {nav === 'memory' && <MemoryCronPage wsTick={wsTick} />}
         {nav === 'guide' && <GuidePage />}
         {nav === 'settings' && <SettingsPage onRefreshGlobal={refreshGlobal} />}
       </main>

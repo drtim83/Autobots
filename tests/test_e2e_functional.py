@@ -63,7 +63,7 @@ def test_full_e2e_feature_sweep(tmp_home: Path) -> None:
 
         # 3. Bot Fleet full CRUD + Markdown + Duplicate + Delete
         bots = client.get("/api/bots").json()["bots"]
-        assert len(bots) == 4
+        assert len(bots) == 5
 
         created = client.post(
             "/api/bots",
@@ -92,7 +92,7 @@ def test_full_e2e_feature_sweep(tmp_home: Path) -> None:
         # 4. Curated Library (no remote OpenClaw downloads) + Manual Import (.zip & .py) + Guided Creators + Dry-Run
         lib = client.get("/api/library").json()
         assert lib["external_openclaw_download_enabled"] is False
-        assert len(lib["skills"]) == 6
+        assert len(lib["skills"]) == 7
 
         # Zip skill import
         zbuf = io.BytesIO()

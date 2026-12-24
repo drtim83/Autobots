@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hmac
+import html
 import os
 import re
 from contextlib import asynccontextmanager
@@ -14,7 +16,7 @@ import httpx
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -231,14 +233,59 @@ class MemoryAddReq(BaseModel):
 
 
 class CronCreateReq(BaseModel):
-    bot_id: str
+    bot_id: str = "optimus"
     name: str
     cron_expr: str
-    prompt: str
+    prompt: str = ""
+    target_type: str = "bot"
+    workflow_id: str = ""
+    enabled: bool = True
+
+
+class CronUpdateReq(BaseModel):
+    name: str | None = None
+    cron_expr: str | None = None
+    bot_id: str | None = None
+    prompt: str | None = None
+    enabled: bool | None = None
+    target_type: str | None = None
+    workflow_id: str | None = None
 
 
 class CronToggleReq(BaseModel):
     enabled: bool
+
+
+class SwarmWorkflowCreateReq(BaseModel):
+    name: str
+    description: str = ""
+    coordinator_bot_id: str = "optimus"
+    nodes: list[dict[str, Any]] | None = None
+    edges: list[dict[str, Any]] | None = None
+    source_format: str = "autobots"
+
+
+class SwarmWorkflowUpdateReq(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    coordinator_bot_id: str | None = None
+    nodes: list[dict[str, Any]] | None = None
+    edges: list[dict[str, Any]] | None = None
+
+
+class SwarmWorkflowRunReq(BaseModel):
+    goal: str = ""
+
+
+class SwarmTaskUpdateReq(BaseModel):
+    worker_bot_id: str | None = None
+    role: str | None = None
+    instruction: str | None = None
+    step_type: str | None = None
+    tool_name: str | None = None
+    tool_args: dict[str, Any] | None = None
+    model_policy: str | None = None
+    condition_expr: str | None = None
 
 
 class SettingsUpdateReq(BaseModel):
@@ -315,6 +362,7 @@ class AutobotsRuntime:
             self.ws_hub,
             cfg_mgr=self.cfg_mgr,
             gmail_watcher=self.gmail_watcher,
+            swarm=self.swarm,
         )
         self.telegram = TelegramGateway(
             self.cfg_mgr,
@@ -338,6 +386,7 @@ class AutobotsRuntime:
     async def startup(self, start_background: bool = True) -> None:
         await self.db.connect()
         await self.workspaces.ensure_default_workspaces()
+        await self.swarm.ensure_builtin_templates()
         if start_background:
             self.scheduler.start()
             if self.cfg_mgr.config.keep_mac_awake:
@@ -398,8 +447,72 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         allow_headers=["*"],
     )
 
+    def _configured_api_token() -> str:
+        return (os.environ.get("AUTOBOTS_API_TOKEN") or rt.cfg_mgr.get_secret("AUTOBOTS_API_TOKEN")).strip()
+
+    def _extract_bearer_or_header_token(headers: Any) -> str:
+        tok = (headers.get("x-autobots-token") or "").strip()
+        if tok:
+            return tok
+        auth = (headers.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return ""
+
+    @app.middleware("http")
+    async def enforce_optional_api_token(request: Request, call_next: Any) -> Any:
+        expected = _configured_api_token()
+        if expected and request.url.path.startswith("/api/"):
+            exempt = {"/api/health", "/api/google/oauth/callback", "/api/microsoft/oauth/callback"}
+            if request.url.path not in exempt:
+                provided = _extract_bearer_or_header_token(request.headers)
+                if not provided or not hmac.compare_digest(provided, expected):
+                    return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def validate_host_header(request: Request, call_next: Any) -> Any:
+        cfg_host = (rt.cfg_mgr.config.host or "").strip().lower()
+        if cfg_host != "0.0.0.0":
+            raw_host = (request.headers.get("host") or "").strip().lower()
+            if raw_host:
+                if raw_host.startswith("["):
+                    end = raw_host.find("]")
+                    host_only = raw_host[1:end] if end != -1 else raw_host
+                else:
+                    host_only = raw_host.rsplit(":", 1)[0]
+                allowed_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
+                if cfg_host:
+                    allowed_hosts.add(cfg_host)
+                if host_only not in allowed_hosts:
+                    return JSONResponse({"detail": "Forbidden Host header"}, status_code=403)
+        return await call_next(request)
+
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
+        origin = (ws.headers.get("origin") or "").strip().rstrip("/")
+        if origin:
+            cfg_host = (rt.cfg_mgr.config.host or "127.0.0.1").strip().lower()
+            cfg_port = int(rt.cfg_mgr.config.port or 8787)
+            allowed_origins = {
+                "http://127.0.0.1:8787",
+                "http://localhost:8787",
+                "http://127.0.0.1:5173",
+                "http://localhost:5173",
+                f"http://{cfg_host}:{cfg_port}",
+            }
+            if origin.lower() not in allowed_origins:
+                await ws.close(code=1008)
+                return
+        expected_tok = _configured_api_token()
+        if expected_tok:
+            provided_tok = (
+                (ws.query_params.get("token") or "").strip()
+                or _extract_bearer_or_header_token(ws.headers)
+            )
+            if not provided_tok or not hmac.compare_digest(provided_tok, expected_tok):
+                await ws.close(code=1008)
+                return
         await rt.ws_hub.connect(ws)
         try:
             while True:
@@ -817,12 +930,136 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
     async def list_swarms() -> dict[str, Any]:
         return {"runs": await rt.swarm.list_runs()}
 
+    @app.get("/api/swarm/workflows")
+    async def list_swarm_workflows() -> dict[str, Any]:
+        return {"workflows": await rt.swarm.list_workflows()}
+
+    @app.post("/api/swarm/workflows")
+    async def create_swarm_workflow(req: SwarmWorkflowCreateReq) -> dict[str, Any]:
+        try:
+            return await rt.swarm.create_workflow(
+                name=req.name,
+                description=req.description,
+                coordinator_bot_id=req.coordinator_bot_id,
+                nodes=req.nodes,
+                edges=req.edges,
+                source_format=req.source_format,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/swarm/workflows/import-n8n")
+    async def import_swarm_workflow_n8n(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+        if isinstance(body, dict) and isinstance(body.get("workflow"), dict):
+            payload = body["workflow"]
+            default_bot_id = str(body.get("default_bot_id") or "optimus")
+            save = bool(body.get("save", True))
+        elif isinstance(body, dict) and isinstance(body.get("nodes"), list):
+            payload = body
+            default_bot_id = "optimus"
+            save = True
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either {'workflow': <n8n json>, 'default_bot_id', 'save'} or a raw n8n workflow JSON object with 'nodes'.",
+            )
+        try:
+            return await rt.swarm.import_n8n(
+                payload, default_bot_id=default_bot_id, save=save
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/swarm/workflows/{workflow_id}")
+    async def get_swarm_workflow(workflow_id: str) -> dict[str, Any]:
+        wf = await rt.swarm.get_workflow(workflow_id)
+        if not wf:
+            raise HTTPException(status_code=404, detail="Swarm workflow not found")
+        return wf
+
+    @app.put("/api/swarm/workflows/{workflow_id}")
+    async def update_swarm_workflow(workflow_id: str, req: SwarmWorkflowUpdateReq) -> dict[str, Any]:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        try:
+            return await rt.swarm.update_workflow(workflow_id, patch)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/swarm/workflows/{workflow_id}")
+    async def delete_swarm_workflow(workflow_id: str) -> dict[str, Any]:
+        await rt.swarm.delete_workflow(workflow_id)
+        return {"deleted": workflow_id}
+
+    @app.post("/api/swarm/workflows/{workflow_id}/duplicate")
+    async def duplicate_swarm_workflow(workflow_id: str, request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        name = str((body or {}).get("name") or "").strip() or None
+        try:
+            return await rt.swarm.duplicate_workflow(workflow_id, name=name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/swarm/workflows/{workflow_id}/reset")
+    async def reset_swarm_template(workflow_id: str) -> dict[str, Any]:
+        try:
+            return await rt.swarm.reset_template(workflow_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/swarm/workflows/{workflow_id}/export-n8n")
+    async def export_swarm_workflow_n8n(workflow_id: str) -> dict[str, Any]:
+        try:
+            return await rt.swarm.export_n8n(workflow_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/swarm/workflows/{workflow_id}/run")
+    async def run_swarm_workflow(workflow_id: str, req: SwarmWorkflowRunReq) -> dict[str, Any]:
+        try:
+            return await rt.swarm.start_dag_workflow(
+                workflow_id=workflow_id,
+                goal=req.goal,
+                source_channel="web",
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.get("/api/swarm/{run_id}")
     async def get_swarm(run_id: str) -> dict[str, Any]:
         run = await rt.swarm.get_run(run_id)
         if not run:
             raise HTTPException(status_code=404, detail="Swarm run not found")
         return run
+
+    @app.put("/api/swarm/{run_id}/tasks/{task_id}")
+    async def update_swarm_task(run_id: str, task_id: str, req: SwarmTaskUpdateReq) -> dict[str, Any]:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        try:
+            return await rt.swarm.update_run_task(run_id, task_id, patch)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/swarm/{run_id}/tasks/{task_id}/rerun")
+    async def rerun_swarm_from_task(run_id: str, task_id: str) -> dict[str, Any]:
+        try:
+            return await rt.swarm.rerun_from_task(run_id, task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/swarm/job-hunt")
     async def start_job_hunt_swarm_api(request: Request) -> dict[str, Any]:
@@ -1028,13 +1265,31 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         return {"deleted": memory_id}
 
     @app.get("/api/cron")
-    async def list_cron() -> dict[str, Any]:
-        return {"jobs": await rt.scheduler.list_jobs()}
+    async def list_cron(workflow_id: str | None = None) -> dict[str, Any]:
+        return {"jobs": await rt.scheduler.list_jobs(workflow_id=workflow_id)}
 
     @app.post("/api/cron")
     async def create_cron(req: CronCreateReq) -> dict[str, Any]:
         try:
-            return await rt.scheduler.create_job(req.bot_id, req.name, req.cron_expr, req.prompt)
+            return await rt.scheduler.create_job(
+                req.bot_id,
+                req.name,
+                req.cron_expr,
+                req.prompt,
+                target_type=req.target_type,
+                workflow_id=req.workflow_id,
+                enabled=req.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.put("/api/cron/{job_id}")
+    async def update_cron(job_id: str, req: CronUpdateReq) -> dict[str, Any]:
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        try:
+            return await rt.scheduler.update_job(job_id, patch)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1156,8 +1411,9 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
     @app.get("/api/google/oauth/callback")
     async def google_oauth_callback(code: str = "", state: str = "", error: str = "") -> Any:
         if error:
+            safe_error = html.escape(error)
             return HTMLResponse(
-                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Google Sign-In Error</h2><p>{error}</p></body></html>",
+                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Google Sign-In Error</h2><p>{safe_error}</p></body></html>",
                 status_code=400,
             )
         if not code or not state:
@@ -1167,7 +1423,7 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
             )
         try:
             st = await rt.google_workspace.exchange_code(code, state)
-            email_lbl = st.get("email") or "your Google account"
+            email_lbl = html.escape(str(st.get("email") or "your Google account"))
             return HTMLResponse(
                 f"<html><body style='font-family:-apple-system,sans-serif;max-width:560px;margin:48px auto'>"
                 f"<h2>✅ Google Workspace Connected!</h2>"
@@ -1176,8 +1432,9 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
                 f"</body></html>"
             )
         except Exception as exc:
+            safe_exc = html.escape(str(exc))
             return HTMLResponse(
-                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ OAuth Failed</h2><p>{exc}</p></body></html>",
+                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ OAuth Failed</h2><p>{safe_exc}</p></body></html>",
                 status_code=400,
             )
 
@@ -1219,8 +1476,10 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
     @app.get("/api/microsoft/oauth/callback")
     async def microsoft_oauth_callback(code: str = "", state: str = "", error: str = "", error_description: str = "") -> Any:
         if error:
+            safe_error = html.escape(error)
+            safe_desc = html.escape(error_description)
             return HTMLResponse(
-                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Microsoft Sign-In Error</h2><p>{error}: {error_description}</p></body></html>",
+                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Microsoft Sign-In Error</h2><p>{safe_error}: {safe_desc}</p></body></html>",
                 status_code=400,
             )
         if not code or not state:
@@ -1230,16 +1489,19 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
             )
         try:
             res = await rt.microsoft_workspace.exchange_code(code, state)
+            safe_account = html.escape(str(res["account"]))
+            safe_email = html.escape(str(res.get("email") or res["account"]))
             return HTMLResponse(
                 f"<html><body style='font-family:-apple-system,sans-serif;max-width:560px;margin:48px auto'>"
                 f"<h2>✅ Microsoft Account Connected!</h2>"
-                f"<p>Authorized <strong>{res.get('email') or res['account']}</strong> under slot <code>{res['account']}</code>.</p>"
-                f"<p>Close this tab and test <code>/outlook</code> or <code>@ratchet check my {res['account']} emails</code> in Telegram.</p>"
+                f"<p>Authorized <strong>{safe_email}</strong> under slot <code>{safe_account}</code>.</p>"
+                f"<p>Close this tab and test <code>/outlook</code> or <code>@ratchet check my {safe_account} emails</code> in Telegram.</p>"
                 f"</body></html>"
             )
         except Exception as exc:
+            safe_exc = html.escape(str(exc))
             return HTMLResponse(
-                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Microsoft OAuth Failed</h2><p>{exc}</p></body></html>",
+                f"<html><body style='font-family:-apple-system,sans-serif;margin:48px'><h2>❌ Microsoft OAuth Failed</h2><p>{safe_exc}</p></body></html>",
                 status_code=400,
             )
 
@@ -1251,6 +1513,7 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
             "prerequisites": root / "docs" / "PREREQUISITES.md",
             "user-guide": root / "docs" / "USER_GUIDE.md",
             "custom-tools": root / "docs" / "CUSTOM_TOOLS_AND_SKILLS_GUIDE.md",
+            "security-posture": root / "docs" / "SECURITY_POSTURE_ASSESSMENT.md",
         }
         path = doc_map.get(slug)
         if not path or not path.exists():
@@ -1462,11 +1725,16 @@ def create_app(home: Path | None = None, start_background: bool = True) -> FastA
         async def serve_spa(full_path: str) -> Any:
             if full_path.startswith(("api/", "ws")):
                 raise HTTPException(status_code=404, detail="Not found")
-            candidate = dist_dir / full_path
-            if full_path and candidate.is_file():
+            dist_root = dist_dir.resolve()
+            if ".." in full_path.replace("\\", "/").split("/"):
+                raise HTTPException(status_code=403, detail="Forbidden path")
+            candidate = (dist_root / full_path).resolve()
+            if candidate != dist_root and dist_root not in candidate.parents:
+                raise HTTPException(status_code=403, detail="Forbidden path")
+            if full_path and dist_root in candidate.parents and candidate.is_file():
                 return FileResponse(candidate)
             return FileResponse(
-                dist_dir / "index.html",
+                dist_root / "index.html",
                 headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
             )
 

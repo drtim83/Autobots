@@ -37,7 +37,7 @@ def test_bot_registry_crud_and_markdown_files(tmp_home: Path) -> None:
     reg = BotRegistry(cfg)
     bots = reg.list_bots()
     ids = {b["id"] for b in bots}
-    assert {"optimus", "wheeljack", "perceptor", "bumblebee"}.issubset(ids)
+    assert {"optimus", "wheeljack", "perceptor", "bumblebee", "red_tamer"}.issubset(ids)
 
     created = reg.create_bot(
         {
@@ -84,10 +84,11 @@ async def test_curated_library_no_openclaw_remote_download(tmp_home: Path) -> No
     cfg = ConfigManager(tmp_home)
     skills = CuratedSkillManager(cfg)
     all_skills = skills.list_all_skills()
-    assert len(all_skills) == 6
+    assert len(all_skills) == 7
     slugs = {s["slug"] for s in all_skills}
     assert "morning-briefing-heartbeat" in slugs
     assert "workflow-skill-capturer" in slugs
+    assert "security-posture-audit" in slugs
 
 
 @pytest.mark.asyncio
@@ -190,7 +191,7 @@ async def test_prerequisites_and_api_endpoints(tmp_home: Path) -> None:
         assert r_lib.status_code == 200
         lib = r_lib.json()
         assert lib["external_openclaw_download_enabled"] is False
-        assert len(lib["skills"]) == 6
+        assert len(lib["skills"]) == 7
         assert len(lib["tools"]) >= 12
 
         r_bots = client.get("/api/bots")

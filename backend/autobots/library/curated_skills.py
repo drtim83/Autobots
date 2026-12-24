@@ -124,6 +124,37 @@ Run inexpensive background check-ins without waking the user unnecessarily.
 3. Present the draft to the user (or save into their bot workspace `skills/` only with explicit confirmation) so they can review and enable it in the Skills Studio.
 """,
     },
+    {
+        "slug": "security-posture-audit",
+        "name": "Security Posture & Guardrail Audit",
+        "category": "Security",
+        "origin_inspiration": "Autobots Red Tamer Defensive Specification",
+        "description": "4-phase defensive security audit workflow (Posture Assessment, Guardrail Validation, Root-Cause Vulnerability Analysis, Prioritized Fix Recommendations) aligned with Dr. Tok's architecture.",
+        "recommended_tools": ["security_posture_scan", "file_read", "file_search", "delegate_agent", "memory_store"],
+        "instructions": """# Security Posture & Guardrail Audit
+
+## Purpose
+Continuously assess Autobots fleet security posture, validate defensive guardrails, and prioritize root-cause remediation without running destructive or live offensive exploits.
+
+## 4-Phase Defensive Procedure
+1. **Security Posture Assessment**
+   - Run `security_posture_scan(scope='all')` to inspect secret file permissions, network/config exposure, bot tool privilege combinations, and custom Python tools.
+   - Map primary attack surfaces and identify gaps against Dr. Timothy Tok's least-privilege and human-in-the-loop architecture.
+2. **Defensive Guardrail Validation**
+   - Verify sandbox boundaries, approval gates, AST static checks, domain/host allowlists, SSRF defenses, and fail-closed invariants via code inspection (`file_read` / `file_search`) and automated unit tests — never execute live offensive exploitation or exfiltrate secrets.
+3. **Vulnerability & Root-Cause Analysis**
+   - Prioritize findings by impact (`Critical > High > Medium > Low > Info`).
+   - Document exact file paths, root causes, and authoritative reference URLs (OWASP / CWE).
+4. **Recommendation Generation & Cross-Functional Coordination**
+   - Produce a prioritized fix list with trade-off analysis and coordinate execution:
+     - `@optimus` — coordination, triage, and fleet response (Riot role)
+     - `@perceptor` — security research, standards, and citation documentation
+     - `@bumblebee` — fast local validation and quick health checks
+     - `@wheeljack` — safe code patches via `self_upgrade` (Striker role)
+     - `@ironhide` — MacOps and native bridge hardening (Striker MacOps role)
+   - Store durable remediation decisions in memory (`memory_store`).
+""",
+    },
 ]
 
 

@@ -356,9 +356,11 @@ class TelegramGateway:
                 if not code:
                     code = secrets.token_hex(3).upper()
                     self.cfg_mgr.save_config({"telegram_pairing_code": code})
+                    print(f"[Autobots] Telegram pairing code: {code}", flush=True)
                 await update.effective_message.reply_text(
                     f"Autobots pairing required.\nYour Telegram User ID: {uid}\n"
-                    f"Either add {uid} in Autobots Settings or run:\n/pair {code}"
+                    f"Add {uid} in Autobots Settings or retrieve the one-time pairing code "
+                    "from Autobots Settings / server logs and run /pair <code>."
                 )
             else:
                 await update.effective_message.reply_text(
@@ -1054,7 +1056,9 @@ class TelegramGateway:
 
         if not msg.photo and not msg.voice and not msg.document:
             low = raw_text.strip().lower()
-            if low in {"approve", "approved", "yes", "allow", "deny", "denied", "no", "reject"}:
+            explicit_keywords = {"approve", "approved", "deny", "denied", "reject"}
+            reply_keywords = {"yes", "allow", "no"}
+            if low in explicit_keywords or low in reply_keywords:
                 pending = await self.approvals.list_approvals(status="pending", limit=5)
                 if pending:
                     target = None
@@ -1063,7 +1067,7 @@ class TelegramGateway:
                     if m_id:
                         aid = m_id.group(0)
                         target = next((p for p in pending if p.get("id") == aid), None)
-                    elif len(pending) == 1:
+                    elif low in explicit_keywords and len(pending) == 1:
                         target = pending[0]
                     if target is not None:
                         approved = low in {"approve", "approved", "yes", "allow"}

@@ -166,6 +166,7 @@ class MemoryManager:
         bot_id: str,
         messages: list[dict[str, Any]],
         max_keep: int = 16,
+        policy: str = "auto",
     ) -> list[dict[str, Any]]:
         """Keep recent messages verbatim and summarize older overflow when long."""
         if len(messages) <= max_keep:
@@ -186,7 +187,7 @@ class MemoryManager:
                         },
                         {"role": "user", "content": snippet[:4000]},
                     ],
-                    policy="auto",
+                    policy=policy,
                     is_heartbeat=True,
                     max_tokens=256,
                 )

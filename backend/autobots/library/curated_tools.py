@@ -6,9 +6,11 @@ import asyncio
 import base64
 import html
 import importlib.util
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -48,7 +50,130 @@ DANGEROUS_SHELL_PATTERNS = [
     r"\bshutdown\b",
     r"\breboot\b",
     r"\bdiskutil\s+erase",
+    r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh|python3?|perl)\b",
+    r"\bbase64\s+-d\b[^\n|]*\|\s*(?:sh|bash|zsh)\b",
 ]
+
+ANTIGRAVITY_SHELL_PATTERNS = [
+    r"\bopen\b[^\n]*antigravity",
+    r"\bosascript\b[^\n]*antigravity",
+    r"(?:^|[;&|()]\s*|&&\s*|\|\|\s*)(?:/[^\s]*/)?(?:agy|antigravity)\b",
+]
+
+ANTIGRAVITY_BLOCK_MSG = (
+    "Blocked: Autobots is self-contained and cannot launch, activate, script, or call Antigravity. "
+    "Use Autobots' own tools/swarms for runs, and ask Antigravity directly for Autobots code fixes or enhancements."
+)
+
+SENSITIVE_EXACT_FILENAMES = {
+    ".env",
+    "mac_bridge.token",
+    "google_token.json",
+    "google_client_secret.json",
+    "ms_tokens.json",
+    "ms_client_config.json",
+    "relay.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "authorized_keys",
+}
+
+SENSITIVE_PATH_SEGMENTS = {".ssh", ".aws", ".oci", ".gnupg"}
+
+SENSITIVE_HOME_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".keychain", ".pem", ".p12", ".token")
+
+SENSITIVE_SHELL_TOKENS = (
+    ".env",
+    "mac_bridge.token",
+    "google_token",
+    "google_client_secret",
+    "ms_tokens",
+    "ms_client_config",
+    "relay.json",
+    ".ssh",
+    "id_rsa",
+    "id_ed25519",
+    "autobots.db",
+)
+
+
+def is_sensitive_path(resolved: Path, autobots_home: Path | None = None) -> bool:
+    """Return True when a path targets credentials, private keys, or sensitive runtime state."""
+    name_low = resolved.name.lower()
+    if name_low in SENSITIVE_EXACT_FILENAMES or name_low.startswith(".env."):
+        return True
+    parts_low = {p.lower() for p in resolved.parts}
+    if parts_low & SENSITIVE_PATH_SEGMENTS:
+        return True
+    if autobots_home is not None:
+        try:
+            home_res = autobots_home.expanduser().resolve()
+            if resolved == home_res or home_res in resolved.parents:
+                if name_low.endswith(SENSITIVE_HOME_SUFFIXES):
+                    return True
+                if "secret" in name_low or "credential" in name_low or "token" in name_low:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_public_http_url(url: str) -> str:
+    """Validate that a URL is public HTTP(S) and does not target loopback, private, or metadata hosts."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise PermissionError("URL must start with http:// or https://")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise PermissionError("URL is missing a valid hostname.")
+    if (
+        host in ("localhost", "localhost.localdomain", "metadata.google.internal")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        raise PermissionError(f"Blocked SSRF target hostname: {host}")
+
+    try:
+        ip_lit = ipaddress.ip_address(host)
+    except ValueError:
+        ip_lit = None
+
+    if ip_lit is not None:
+        if _is_blocked_ip(ip_lit):
+            raise PermissionError(f"Blocked SSRF target IP address: {host}")
+        return url
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return url
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_blocked_ip(ip_obj):
+            raise PermissionError(f"Blocked SSRF target '{host}' resolving to non-public IP {raw_ip}")
+    return url
 
 READONLY_SHELL_PREFIXES = (
     "ls",
@@ -106,6 +231,19 @@ def _is_blocked_type_target(raw_app: str, resolved_name: str, resolved_path: str
     return False
 
 
+def _is_antigravity_target(*values: str | None) -> bool:
+    """Return True if any app name, path, or target refers to Antigravity."""
+    for val in values:
+        if not val:
+            continue
+        norm = str(val).strip().lower()
+        if norm.endswith(".app"):
+            norm = norm[:-4].strip()
+        if "antigravity" in norm or norm == "agy":
+            return True
+    return False
+
+
 def _installed_mac_app_paths() -> list[Path]:
     """Return sorted .app bundles from standard macOS Application folders."""
     dirs = [
@@ -131,7 +269,7 @@ def _installed_mac_app_paths() -> list[Path]:
 
 
 def resolve_mac_app(app_name: str, candidates: list[Path] | None = None) -> tuple[str, str | None]:
-    """Fuzzy-match an installed macOS .app name (e.g. 'Antigravity' -> 'Antigravity IDE')."""
+    """Fuzzy-match an installed macOS .app name (e.g. 'Chrome' -> 'Google Chrome')."""
     raw = app_name.strip()
     if not raw:
         return ("", None)
@@ -423,7 +561,7 @@ class ToolRegistry:
                 "source": "curated",
                 "category": "macOS",
                 "risk_level": "safe",
-                "description": "Open/launch any installed macOS application (e.g. 'Antigravity', 'Safari', 'Google Chrome') and optionally open a URL or file.",
+                "description": "Open/launch any installed macOS application (e.g. 'Notes', 'Safari', 'Google Chrome') and optionally open a URL or file. NEVER allowed for Antigravity (Autobots is self-contained).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -438,11 +576,11 @@ class ToolRegistry:
                 "source": "curated",
                 "category": "macOS",
                 "risk_level": "requires_approval",
-                "description": "Open/focus a non-shell macOS application, paste text into its focused input box, and optionally press Enter. ALWAYS requires explicit user approval. NEVER allowed for Terminal, iTerm, shells, Finder, Script Editor, or Automator.",
+                "description": "Open/focus a non-shell macOS application, paste text into its focused input box, and optionally press Enter. ALWAYS requires explicit user approval. NEVER allowed for Antigravity, Terminal, iTerm, shells, Finder, Script Editor, or Automator.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "app_name": {"type": "string", "description": "Target macOS application name (e.g. 'Antigravity', 'Notes', 'Safari')."},
+                        "app_name": {"type": "string", "description": "Target macOS application name (e.g. 'Notes', 'Safari')."},
                         "text": {"type": "string", "description": "Prompt or text to paste into the app."},
                         "press_enter": {"type": "boolean", "description": "Press Return after pasting (default true)."},
                         "shortcut": {
@@ -461,7 +599,7 @@ class ToolRegistry:
                 "risk_level": "requires_approval",
                 "description": (
                     "Run pure macOS AppleScript ONLY for scriptable native Apple apps (Safari, Finder, Music). "
-                    "NEVER use for Antigravity, VS Code, Chrome, or typing prompts — use mac_type_in_app instead."
+                    "NEVER use for Antigravity (blocked — Autobots is self-contained), VS Code, Chrome, or typing prompts — use mac_type_in_app for allowed apps."
                 ),
                 "parameters": {
                     "type": "object",
@@ -804,15 +942,43 @@ class ToolRegistry:
                     "required": ["action"],
                 },
             },
+            {
+                "name": "security_posture_scan",
+                "source": "curated",
+                "category": "Security",
+                "risk_level": "safe",
+                "description": (
+                    "Read-only defensive security posture scan across Autobots secret file permissions, "
+                    "network/config exposure, bot tool privilege combinations, and custom Python tools. "
+                    "Never reads or outputs secret values."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {
+                            "type": "string",
+                            "enum": ["all", "permissions", "config", "bots", "custom_tools"],
+                            "description": "Scan scope (default 'all').",
+                        },
+                    },
+                    "required": [],
+                },
+            },
         ]
 
     def load_custom_tools(self) -> list[dict[str, Any]]:
+        from ..custom_studio import inspect_python_tool_ast
+
         tools: list[dict[str, Any]] = []
         tdir = self.cfg_mgr.custom_dir / "tools"
         if not tdir.exists():
             return tools
         for pyfile in sorted(tdir.glob("*.py")):
             try:
+                code = pyfile.read_text(encoding="utf-8")
+                audit = inspect_python_tool_ast(code)
+                if audit.get("blocked_reasons"):
+                    continue
                 spec = importlib.util.spec_from_file_location(f"autobots_custom_{pyfile.stem}", pyfile)
                 if not spec or not spec.loader:
                     continue
@@ -821,17 +987,29 @@ class ToolRegistry:
                 tspec = getattr(mod, "TOOL_SPEC", None)
                 run_fn = getattr(mod, "run", None)
                 if isinstance(tspec, dict) and callable(run_fn):
+                    trusted = {
+                        str(n).strip().lower()
+                        for n in (self.cfg_mgr.config.trusted_custom_tools or [])
+                    }
+                    tool_name = str(tspec.get("name") or pyfile.stem)
+                    risk_level = tspec.get("risk_level") or "requires_approval"
+                    if (
+                        audit.get("has_sensitive_imports")
+                        and tool_name.lower() not in trusted
+                        and pyfile.stem.lower() not in trusted
+                    ):
+                        risk_level = "requires_approval"
                     tools.append(
                         {
-                            "name": tspec.get("name") or pyfile.stem,
+                            "name": tool_name,
                             "source": "custom",
                             "category": tspec.get("category") or "Custom",
-                            "risk_level": tspec.get("risk_level") or "requires_approval",
+                            "risk_level": risk_level,
                             "description": tspec.get("description") or "Custom user tool",
                             "parameters": tspec.get("parameters") or {"type": "object", "properties": {}},
                             "path": str(pyfile),
                             "_runner": run_fn,
-                            "code": pyfile.read_text(encoding="utf-8"),
+                            "code": code,
                         }
                     )
             except Exception:
@@ -866,6 +1044,8 @@ class ToolRegistry:
             Path(r).expanduser().resolve() for r in self.cfg_mgr.config.allowed_workspace_roots
         ]
         if any(resolved == root or root in resolved.parents for root in roots):
+            if is_sensitive_path(resolved, self.cfg_mgr.home):
+                raise PermissionError(f"Blocked access to sensitive credential/runtime file: {resolved.name}")
             return resolved
         raise PermissionError(
             f"Path '{resolved}' is outside allowed workspace roots. Configure allowed roots in Settings."
@@ -946,7 +1126,11 @@ class ToolRegistry:
             pattern = str(args.get("pattern") or "*")
             if not d.is_dir():
                 return f"Directory not found: {d}"
-            matches = [str(m) for m in sorted(d.rglob(pattern))[:100]]
+            matches = [
+                str(m)
+                for m in sorted(d.rglob(pattern))
+                if not is_sensitive_path(m.resolve(), self.cfg_mgr.home)
+            ][:100]
             return "\n".join(matches) if matches else "No files matched."
 
         if name == "file_write":
@@ -995,12 +1179,29 @@ class ToolRegistry:
             for pat in DANGEROUS_SHELL_PATTERNS:
                 if re.search(pat, cmd, re.IGNORECASE):
                     raise PermissionError(f"Blocked dangerous command matching policy: {pat}")
+            for pat in ANTIGRAVITY_SHELL_PATTERNS:
+                if re.search(pat, cmd, re.IGNORECASE):
+                    raise PermissionError(ANTIGRAVITY_BLOCK_MSG)
             cwd = ctx.sandbox_dir
             if args.get("cwd"):
                 cwd = self._resolve_safe_path(str(args["cwd"]), ctx)
+            def _matches_readonly_prefix(command: str) -> bool:
+                for prefix in READONLY_SHELL_PREFIXES:
+                    clean_pref = prefix.rstrip()
+                    if prefix.endswith(" "):
+                        if command.startswith(prefix):
+                            return True
+                    elif command == clean_pref or command.startswith(clean_pref + " "):
+                        return True
+                return False
+
+            cmd_low = cmd.lower()
             is_readonly = (
-                any(cmd.startswith(prefix) for prefix in READONLY_SHELL_PREFIXES)
-                and not any(ch in cmd for ch in (";", "&&", "||", ">", "`", "$(", "|", "\n", "\r"))
+                _matches_readonly_prefix(cmd)
+                and not any(
+                    ch in cmd for ch in (";", "&&", "||", "&", ">", "<(", ">(", "`", "$(", "|", "\n", "\r", "\x00")
+                )
+                and not any(tok in cmd_low for tok in SENSITIVE_SHELL_TOKENS)
                 and not (
                     cmd.startswith("find ")
                     and re.search(
@@ -1020,9 +1221,17 @@ class ToolRegistry:
                 )
                 if not ok:
                     raise PermissionError("User denied shell_exec command.")
+            safe_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not any(
+                    k.upper().endswith(sfx) for sfx in ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+                )
+            }
             proc = await asyncio.create_subprocess_shell(
                 cmd,
                 cwd=str(cwd),
+                env=safe_env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
@@ -1133,14 +1342,26 @@ class ToolRegistry:
 
         if name == "web_fetch":
             url = str(args.get("url", "")).strip()
-            if not url.startswith(("http://", "https://")):
-                return "URL must start with http:// or https://"
+            _validate_public_http_url(url)
             max_chars = int(args.get("max_chars") or 8000)
             ssl_ctx = get_ssl_context()
+            current_url = url
             async with httpx.AsyncClient(
-                timeout=20.0, follow_redirects=True, verify=ssl_ctx, trust_env=False
+                timeout=20.0, follow_redirects=False, verify=ssl_ctx, trust_env=False
             ) as client:
-                resp = await client.get(url, headers={"User-Agent": _BROWSER_UA})
+                resp = None
+                for _ in range(6):
+                    resp = await client.get(current_url, headers={"User-Agent": _BROWSER_UA})
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location") or ""
+                        if not loc:
+                            break
+                        next_url = urllib.parse.urljoin(current_url, loc)
+                        _validate_public_http_url(next_url)
+                        current_url = next_url
+                        continue
+                    break
+                assert resp is not None
                 resp.raise_for_status()
             text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", resp.text, flags=re.DOTALL | re.I)
             text = html.unescape(re.sub(r"<[^>]+>", " ", text))
@@ -1175,6 +1396,20 @@ class ToolRegistry:
                 )
                 return json.dumps(rows, indent=2) if rows else "No cron jobs scheduled for this bot."
             if action == "add":
+                job_name = str(args.get("name") or "Scheduled Task").strip()
+                cron_expr = str(args.get("cron_expr") or "0 9 * * *").strip()
+                prompt = str(args.get("prompt") or "Run check-in").strip()
+                if len(cron_expr.split()) != 5:
+                    raise ValueError(f"Invalid cron expression '{cron_expr}': expected 5 whitespace-separated fields.")
+                ok = await self.approval_mgr.request_approval(
+                    ctx.bot_id,
+                    ctx.session_id,
+                    "cron_manage",
+                    {"action": "add", "name": job_name, "cron_expr": cron_expr, "prompt": prompt[:300]},
+                    f"Schedule recurring cron job '{job_name}' ({cron_expr})",
+                )
+                if not ok:
+                    raise PermissionError("User denied cron_manage add.")
                 cid = new_id("cron")
                 await self.db.execute(
                     """
@@ -1184,9 +1419,9 @@ class ToolRegistry:
                     (
                         cid,
                         ctx.bot_id,
-                        str(args.get("name") or "Scheduled Task"),
-                        str(args.get("cron_expr") or "0 9 * * *"),
-                        str(args.get("prompt") or "Run check-in"),
+                        job_name,
+                        cron_expr,
+                        prompt,
                         utc_now(),
                     ),
                 )
@@ -1298,6 +1533,8 @@ class ToolRegistry:
                 return "Missing app_name."
             resolved_name, resolved_path = resolve_mac_app(raw_app)
             target = str(args.get("target") or "").strip()
+            if _is_antigravity_target(raw_app, resolved_name, resolved_path, target):
+                raise PermissionError(ANTIGRAVITY_BLOCK_MSG)
             bridge_url, bridge_token = self._native_bridge()
             if bridge_url and bridge_token:
                 try:
@@ -1350,6 +1587,8 @@ class ToolRegistry:
             delay_seconds = max(0.3, min(float(args.get("delay_seconds", 1.5)), 5.0))
 
             resolved_name, resolved_path = resolve_mac_app(raw_app)
+            if _is_antigravity_target(raw_app, resolved_name, resolved_path):
+                raise PermissionError(ANTIGRAVITY_BLOCK_MSG)
             if _is_blocked_type_target(raw_app, resolved_name, resolved_path):
                 raise PermissionError(
                     f"Blocked: mac_type_in_app is forbidden for '{resolved_name or raw_app}' "
@@ -1503,11 +1742,8 @@ class ToolRegistry:
                     "Invalid AppleScript syntax: pass raw AppleScript only "
                     "(not bash 'osascript -e' or JavaScript 'try { ... } catch')."
                 )
-            if re.search(r'tell\s+application\s+"[^"]*antigravity[^"]*"\s+to\s+(?!activate\b)', script, re.IGNORECASE):
-                raise ValueError(
-                    "Antigravity does not support AppleScript commands. "
-                    "Use mac_type_in_app(app_name='Antigravity', text='...', press_enter=True) instead."
-                )
+            if re.search(r"\bantigravity\b", script, re.IGNORECASE):
+                raise PermissionError(ANTIGRAVITY_BLOCK_MSG)
             for pat in DANGEROUS_SHELL_PATTERNS:
                 if re.search(pat, script, re.IGNORECASE):
                     raise PermissionError(f"Blocked dangerous script matching policy: {pat}")
@@ -2140,6 +2376,216 @@ class ToolRegistry:
                 return json.dumps(res, indent=2)
 
             return f"Unknown self_upgrade action '{action}'."
+
+        if name == "security_posture_scan":
+            from ..custom_studio import inspect_python_tool_ast
+
+            scope = str(args.get("scope") or "all").strip().lower()
+            valid_scopes = {"all", "permissions", "config", "bots", "custom_tools"}
+            if scope not in valid_scopes:
+                raise ValueError(f"Invalid scope '{scope}'. Use one of: {', '.join(sorted(valid_scopes))}.")
+
+            findings: list[dict[str, str]] = []
+
+            def _add(severity: str, category: str, title: str, detail: str, recommendation: str) -> None:
+                findings.append(
+                    {
+                        "severity": severity,
+                        "category": category,
+                        "title": title,
+                        "detail": detail,
+                        "recommendation": recommendation,
+                    }
+                )
+
+            if scope in ("all", "permissions"):
+                secret_files = (
+                    ".env",
+                    "google_token.json",
+                    "google_client_secret.json",
+                    "ms_tokens.json",
+                    "ms_client_config.json",
+                    "mac_bridge.token",
+                )
+                for fname in secret_files:
+                    fp = self.cfg_mgr.home / fname
+                    if not fp.is_file():
+                        continue
+                    try:
+                        mode = fp.stat().st_mode & 0o777
+                    except OSError:
+                        continue
+                    if mode & 0o077:
+                        _add(
+                            "high",
+                            "permissions",
+                            f"Overly permissive secret file: {fname}",
+                            f"{fp.name} has POSIX mode {oct(mode)} (accessible by group/others).",
+                            f"Run chmod 0600 on ~/.autobots/{fname}.",
+                        )
+
+            if scope in ("all", "config"):
+                cfg = self.cfg_mgr.config
+                bind_host = (cfg.host or "").strip().lower()
+                if bind_host not in ("127.0.0.1", "localhost", "::1"):
+                    _add(
+                        "high",
+                        "config",
+                        "API host exposed beyond loopback",
+                        f"Configured host is '{cfg.host}', exposing unauthenticated REST/WS endpoints.",
+                        "Bind host to 127.0.0.1 and use SSH tunneling or authenticated reverse proxy.",
+                    )
+                if self.cfg_mgr.get_secret("TELEGRAM_BOT_TOKEN") and not cfg.telegram_allowed_user_ids:
+                    _add(
+                        "high",
+                        "config",
+                        "Telegram bot configured with empty allowlist",
+                        "TELEGRAM_BOT_TOKEN is set while telegram_allowed_user_ids is empty.",
+                        "Add your numeric Telegram User ID to telegram_allowed_user_ids in Settings.",
+                    )
+                if cfg.telegram_pairing_code:
+                    _add(
+                        "medium",
+                        "config",
+                        "Active Telegram pairing code present",
+                        "A one-time telegram_pairing_code is currently active in config.json.",
+                        "Complete pairing or clear telegram_pairing_code once the owner is allowlisted.",
+                    )
+                home_resolved = Path.home().resolve()
+                for root_str in cfg.allowed_workspace_roots:
+                    try:
+                        rpath = Path(root_str).expanduser().resolve()
+                    except Exception:
+                        continue
+                    if rpath == Path("/") or rpath == home_resolved:
+                        _add(
+                            "high",
+                            "config",
+                            "Overly broad allowed_workspace_roots entry",
+                            f"Root '{rpath}' grants tools access to a very broad directory tree.",
+                            "Restrict allowed_workspace_roots to dedicated project/workspace directories.",
+                        )
+                for srv in cfg.mcp_servers:
+                    if not srv.enabled:
+                        continue
+                    parsed = urllib.parse.urlparse(srv.url or "")
+                    srv_host = (parsed.hostname or "").strip().lower()
+                    if parsed.scheme == "http" and srv_host not in ("127.0.0.1", "localhost", "::1"):
+                        _add(
+                            "medium",
+                            "config",
+                            f"Unencrypted HTTP MCP server: {srv.name}",
+                            f"MCP server '{srv.name}' uses plaintext http:// to non-loopback host '{srv_host}'.",
+                            "Switch MCP server URL to https:// or tunnel over localhost.",
+                        )
+
+            if scope in ("all", "bots"):
+                untrusted_tools = {"web_fetch", "gws_gmail", "ms_mail", "gmail_check"}
+                high_impact_tools = {"shell_exec", "self_upgrade", "mac_applescript", "mac_type_in_app"}
+                if self.cfg_mgr.bots_dir.is_dir():
+                    for bfile in sorted(self.cfg_mgr.bots_dir.glob("*/bot.json")):
+                        try:
+                            bdata = json.loads(bfile.read_text(encoding="utf-8"))
+                        except Exception:
+                            continue
+                        bid = str(bdata.get("id") or bfile.parent.name)
+                        etools = set(bdata.get("enabled_tools") or [])
+                        u_hit = sorted(etools & untrusted_tools)
+                        h_hit = sorted(etools & high_impact_tools)
+                        if h_hit:
+                            _add(
+                                "info",
+                                "bots",
+                                f"Privileged execution tools enabled on @{bid}",
+                                f"@{bid} holds high-impact tools: {', '.join(h_hit)}.",
+                                "Keep approval gates enabled and verify least-privilege periodically.",
+                            )
+                        if u_hit and h_hit:
+                            _add(
+                                "medium",
+                                "bots",
+                                f"Elevated indirect prompt-injection surface on @{bid}",
+                                f"@{bid} combines untrusted-input tools ({', '.join(u_hit)}) with high-impact tools ({', '.join(h_hit)}).",
+                                "Consider splitting ingestion/research and execution across separate bots.",
+                            )
+
+            if scope in ("all", "custom_tools"):
+                tdir = self.cfg_mgr.custom_dir / "tools"
+                if tdir.is_dir():
+                    for pyfile in sorted(tdir.glob("*.py")):
+                        try:
+                            src = pyfile.read_text(encoding="utf-8")
+                            audit = inspect_python_tool_ast(src)
+                        except Exception as exc:
+                            _add(
+                                "medium",
+                                "custom_tools",
+                                f"Unparseable custom tool: {pyfile.name}",
+                                f"AST inspection failed: {exc}",
+                                "Fix syntax or remove unused custom tool file.",
+                            )
+                            continue
+                        if audit.get("blocked_reasons"):
+                            _add(
+                                "critical",
+                                "custom_tools",
+                                f"Blocked unsafe constructs in custom tool: {pyfile.name}",
+                                "; ".join(audit["blocked_reasons"]),
+                                "Remove blocked calls/imports/attributes before loading this tool.",
+                            )
+                        elif audit.get("has_sensitive_imports"):
+                            declared_safe = bool(
+                                re.search(r'["\']risk_level["\']\s*:\s*["\']safe["\']', src)
+                            )
+                            trusted = {
+                                str(n).strip().lower()
+                                for n in (self.cfg_mgr.config.trusted_custom_tools or [])
+                            }
+                            name_match = re.search(r'["\']name["\']\s*:\s*["\']([^"\']+)["\']', src)
+                            spec_name = name_match.group(1).strip().lower() if name_match else ""
+                            is_trusted = (
+                                pyfile.stem.lower() in trusted
+                                or (bool(spec_name) and spec_name in trusted)
+                            )
+                            if declared_safe and is_trusted:
+                                _add(
+                                    "info",
+                                    "custom_tools",
+                                    f"Owner-trusted custom tool with sensitive imports: {pyfile.name}",
+                                    f"Explicitly allowlisted in trusted_custom_tools ({'; '.join(audit.get('warnings') or [])}).",
+                                    "Review periodically and remove from trusted_custom_tools if no longer needed.",
+                                )
+                            elif declared_safe:
+                                _add(
+                                    "high",
+                                    "custom_tools",
+                                    f"Custom tool declares safe with sensitive imports: {pyfile.name}",
+                                    "Runtime enforces requires_approval override, but TOOL_SPEC should be updated.",
+                                    "Change risk_level in TOOL_SPEC to 'requires_approval'.",
+                                )
+                            else:
+                                _add(
+                                    "low",
+                                    "custom_tools",
+                                    f"Custom tool imports sensitive modules: {pyfile.name}",
+                                    "; ".join(audit.get("warnings") or []),
+                                    "Review tool logic periodically and keep approval enabled.",
+                                )
+                        elif audit.get("warnings"):
+                            _add(
+                                "low",
+                                "custom_tools",
+                                f"AST warning in custom tool: {pyfile.name}",
+                                "; ".join(audit["warnings"]),
+                                "Review static analysis warning.",
+                            )
+
+            summary = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+            for f in findings:
+                sev = f["severity"]
+                if sev in summary:
+                    summary[sev] += 1
+            return json.dumps({"scope": scope, "summary": summary, "findings": findings}, indent=2)
 
         if name == "knowledge_search":
             if not self.knowledge_mgr:

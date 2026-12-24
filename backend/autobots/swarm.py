@@ -13,6 +13,16 @@ from .bot_registry import BotRegistry
 from .db import Database, new_id, utc_now
 from .library.curated_tools import ToolExecutionContext
 from .llm_router import LLMRouter
+from .swarm_dag import (
+    BUILTIN_DAG_TEMPLATES,
+    VALID_NODE_TYPES,
+    downstream_nodes,
+    evaluate_condition,
+    export_n8n_workflow,
+    import_n8n_workflow,
+    render_template,
+    validate_dag,
+)
 from .ws_hub import WSHub
 
 
@@ -32,6 +42,21 @@ def is_job_hunt_trigger(text: str) -> bool:
     cleaned = re.sub(r"^\s*@[a-zA-Z0-9_-]+\s+", "", (text or "").strip()).strip().lower()
     cleaned = re.sub(r"[.!?,]+$", "", cleaned).strip()
     return cleaned in JOB_HUNT_TRIGGER_PHRASES
+
+
+def parse_job_hunt_mode(goal: str) -> str:
+    """Determine Job Hunt Swarm mode: 'combined', 'linkedin', or 'external'."""
+    cleaned = re.sub(r"^\s*@[a-zA-Z0-9_-]+\s+", "", (goal or "").strip()).strip().lower()
+    cleaned = re.sub(r"[.!?,]+$", "", cleaned).strip()
+    if cleaned in {"apply external", "external job hunt", "3rd party apply"} or (
+        "external" in cleaned or "3rd party" in cleaned
+    ):
+        return "external"
+    if cleaned in {"apply linkedin"} or (
+        "easy apply" in cleaned or "linkedin only" in cleaned
+    ):
+        return "linkedin"
+    return "combined"
 
 
 LOCAL_SWARM_META: dict[str, dict[str, str]] = {
@@ -192,9 +217,23 @@ class SwarmOrchestrator:
         run = await self.db.fetchone("SELECT * FROM swarm_runs WHERE id = ?", (run_id,))
         if not run:
             return None
+        dag_raw = run.get("dag_json") or ""
+        try:
+            run["dag"] = json.loads(dag_raw) if dag_raw else None
+        except Exception:
+            run["dag"] = None
         tasks = await self.db.fetchall(
             "SELECT * FROM swarm_tasks WHERE run_id = ? ORDER BY created_at ASC", (run_id,)
         )
+        for t in tasks:
+            try:
+                t["depends_on"] = json.loads(t.get("depends_on_json") or "[]")
+            except Exception:
+                t["depends_on"] = []
+            try:
+                t["tool_args"] = json.loads(t.get("tool_args_json") or "{}")
+            except Exception:
+                t["tool_args"] = {}
         msgs = await self.db.fetchall(
             "SELECT * FROM swarm_messages WHERE run_id = ? ORDER BY created_at ASC", (run_id,)
         )
@@ -262,9 +301,14 @@ class SwarmOrchestrator:
         task = self._active_tasks.get(run_id)
         if task and not task.done():
             task.cancel()
+        now_stop = utc_now()
         await self.db.execute(
             "UPDATE swarm_runs SET status = 'stopped', completed_at = ? WHERE id = ?",
-            (utc_now(), run_id),
+            (now_stop, run_id),
+        )
+        await self.db.execute(
+            "UPDATE swarm_tasks SET status = 'stopped', completed_at = ? WHERE run_id = ? AND status = 'running'",
+            (now_stop, run_id),
         )
         await self._post_board(run_id, "system", "stopped", "Swarm stopped by user.")
         await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "stopped"})
@@ -458,6 +502,7 @@ Goal: {goal}"""
         finally:
             self._active_tasks.pop(run_id, None)
 
+
     async def start_job_hunt_swarm(
         self,
         goal: str = "job hunt",
@@ -469,6 +514,7 @@ Goal: {goal}"""
         run_id = new_id("swarm")
         now = utc_now()
         clean_goal = (goal or "job hunt").strip()
+        mode = parse_job_hunt_mode(clean_goal)
         await self.db.execute(
             """
             INSERT INTO swarm_runs (id, goal, coordinator_bot_id, status, max_steps, max_workers, final_summary, source_channel, source_chat_id, created_at, completed_at)
@@ -481,10 +527,10 @@ Goal: {goal}"""
             "system",
             "launch",
             (
-                f"🎯 Job Hunt Swarm launched via {source_channel} (100% local LLM, 5 stages).\n"
+                f"🎯 Job Hunt Swarm launched via {source_channel} (100% local LLM, mode={mode}, 5 stages).\n"
                 "Stage 1: @job-hunter — Gmail Dedup & LinkedIn Triage\n"
                 "Stage 2: @browser-agent — LinkedIn Easy Apply Batch\n"
-                "Stage 3: @browser-agent — External ATS Autofill & Keychain Login\n"
+                "Stage 3: @browser-agent — External ATS Autofill & Tier B 1-Tap Staging\n"
                 "Stage 4: @job-hunter — Tracker Update (applied_jobs.json)\n"
                 "Stage 5: @job-hunter — Executive Summary & 1-Tap Links"
             ),
@@ -522,6 +568,7 @@ Goal: {goal}"""
 
     async def _execute_job_hunt_swarm(self, run_id: str, goal: str, max_jobs: int) -> None:
         try:
+            mode = parse_job_hunt_mode(goal)
             jh_bot = self.bots.get_bot("job-hunter") or {"sandbox_dir": str(self.runner.cfg_mgr.home / "bots" / "job-hunter" / "workspace")}
             ba_bot = self.bots.get_bot("browser-agent") or {"sandbox_dir": str(self.runner.cfg_mgr.home / "bots" / "browser-agent" / "workspace")}
 
@@ -631,6 +678,12 @@ Goal: {goal}"""
                         continue
 
                     if "easy apply=true" in ex_low:
+                        if mode == "external":
+                            skipped_records.append(f"{comp_lbl} — {role_lbl} (Easy Apply skipped, mode=external)")
+                            stage2_lines.append(
+                                f"### Role {idx}: {comp_lbl} — {role_lbl}\nURL: {u}\nStatus: Skipped Easy Apply (mode=external)"
+                            )
+                            continue
                         _, b_out = await self.runner.tools.execute(
                             "web_browser_agent",
                             {"action": "apply_job_url", "url": u, "auto_submit": True},
@@ -656,20 +709,81 @@ Goal: {goal}"""
                 "browser_bridge+harness",
             )
 
-            # Stage 3: @browser-agent — External ATS Autofill & Keychain Login
+            # In external mode, also pick up eligible open Tier A links from local trackers
+            if mode == "external" and len(external_queue) < max_jobs:
+                tracker_paths = [
+                    self.runner.cfg_mgr.home / "bots" / "job-hunter" / "workspace" / "applied_jobs.json",
+                    Path.home() / ".gemini" / "antigravity" / "scratch" / "linkedin-job-hunter" / "applied_jobs.json",
+                ]
+                seen_ext_urls = {it["url"].strip().lower() for it in external_queue if it.get("url")}
+                applied_ext_urls: set[str] = set()
+                closed_tokens = ("closed", "not listed", "already applied", "duplicate", "submitted", "applied")
+                for tp in tracker_paths:
+                    if not tp.is_file():
+                        continue
+                    try:
+                        tdata = json.loads(tp.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if not isinstance(tdata, dict):
+                        continue
+                    for ap in tdata.get("applied_jobs") or []:
+                        if isinstance(ap, dict) and ap.get("url"):
+                            applied_ext_urls.add(str(ap["url"]).strip().lower())
+                    for gm in tdata.get("deduplicated_applied_in_gmail") or []:
+                        if isinstance(gm, dict) and gm.get("url"):
+                            applied_ext_urls.add(str(gm["url"]).strip().lower())
+                for tp in tracker_paths:
+                    if len(external_queue) >= max_jobs or not tp.is_file():
+                        break
+                    try:
+                        tdata = json.loads(tp.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if not isinstance(tdata, dict):
+                        continue
+                    candidates: list[dict[str, Any]] = []
+                    for item in tdata.get("staged_jobs") or []:
+                        if isinstance(item, dict) and str(item.get("tier") or "").startswith("Tier A"):
+                            candidates.append(item)
+                    for item in tdata.get("tier_a_checked") or []:
+                        if isinstance(item, dict) and str(item.get("tier") or "").startswith("Tier A"):
+                            st_low = str(item.get("status") or "").lower()
+                            if not any(tok in st_low for tok in closed_tokens):
+                                candidates.append(item)
+                    for cand in candidates:
+                        if len(external_queue) >= max_jobs:
+                            break
+                        cand_url = str(cand.get("direct_url") or cand.get("url") or "").strip()
+                        if not cand_url or cand_url.lower() in seen_ext_urls or cand_url.lower() in applied_ext_urls:
+                            continue
+                        seen_ext_urls.add(cand_url.lower())
+                        external_queue.append(
+                            {
+                                "url": cand_url,
+                                "company": str(cand.get("company") or "(unknown)").strip(),
+                                "role": str(cand.get("role") or "(see listing)").strip(),
+                            }
+                        )
+
+            # Stage 3: @browser-agent — External ATS Autofill & Tier B 1-Tap Staging
             t3_id = await self._create_stage_task(
                 run_id,
                 "browser-agent",
-                "Stage 3: External ATS Autofill & Keychain Login",
-                f"Process {len(external_queue)} queued external ATS role(s) with redirect unwrap, blind Keychain login, resume upload & 2-step approval.",
+                "Stage 3: External ATS Autofill & Tier B 1-Tap Staging",
+                f"Process {len(external_queue)} queued external ATS role(s) with redirect unwrap, blind Keychain login, resume upload, 2-step approval & Tier B staging.",
             )
             stage3_lines: list[str] = []
+            staged_tier_b: list[dict[str, str]] = []
             try:
-                if paused_for_login:
+                if mode == "linkedin":
+                    stage3_lines.append("Skipped — mode=linkedin (LinkedIn Easy Apply only).")
+                elif paused_for_login:
                     stage3_lines.append("Skipped — paused for LinkedIn login in the visible Chrome window.")
                 elif not external_queue:
-                    stage3_lines.append("No external ATS roles queued from Stage 2.")
+                    stage3_lines.append("No external ATS roles queued from Stage 2 or staged Tier A trackers.")
                 else:
+                    chrome_used = True
                     ba_ctx3 = ToolExecutionContext(
                         bot_id="browser-agent",
                         session_id=f"{run_id}:stage3",
@@ -685,8 +799,39 @@ Goal: {goal}"""
                         stage3_lines.append(
                             f"### External {idx}: {item['company']} — {item['role']} ({item['url']})\n{b_out}"
                         )
-                        if "✅ application submitted." in (b_out or "").lower():
+                        out_low = (b_out or "").lower()
+                        if "✅ application submitted." in out_low:
                             _record_submission(item["url"], b_out)
+                        elif any(
+                            tok in out_low
+                            for tok in (
+                                "status: external_login_required",
+                                "status: external_opened",
+                                "portal tier: tier b",
+                            )
+                        ):
+                            ext_m = re.search(r"^External URL:\s*(\S+)", b_out or "", re.MULTILINE)
+                            url_m = re.search(r"^URL:\s*(\S+)", b_out or "", re.MULTILINE)
+                            comp_m = re.search(r"^Company:\s*(.+)$", b_out or "", re.MULTILINE)
+                            role_m = re.search(r"^Role:\s*(.+)$", b_out or "", re.MULTILINE)
+                            stage_url = (
+                                ext_m.group(1).strip()
+                                if ext_m
+                                else (url_m.group(1).strip() if url_m else item["url"])
+                            )
+                            stage_comp = (
+                                comp_m.group(1).strip() if comp_m else item["company"]
+                            )
+                            stage_role = (
+                                role_m.group(1).strip() if role_m else item["role"]
+                            )
+                            staged_tier_b.append(
+                                {
+                                    "company": stage_comp,
+                                    "role": stage_role,
+                                    "url": stage_url,
+                                }
+                            )
             finally:
                 if chrome_used and not paused_for_login:
                     await self.runner.tools.execute("web_browser_agent", {"action": "close"}, ba_ctx)
@@ -699,7 +844,7 @@ Goal: {goal}"""
                 run_id,
                 t3_id,
                 "browser-agent",
-                "Stage 3: External ATS Autofill & Keychain Login",
+                "Stage 3: External ATS Autofill & Tier B 1-Tap Staging",
                 "completed",
                 s3_text,
                 "browser_bridge+vault",
@@ -710,7 +855,7 @@ Goal: {goal}"""
                 run_id,
                 "job-hunter",
                 "Stage 4: Tracker Update (applied_jobs.json)",
-                "Log confirmed submissions into applied_jobs.json and summarize tracker counts.",
+                "Log confirmed submissions and stage Tier B 1-tap links into applied_jobs.json.",
             )
             jh_ctx4 = ToolExecutionContext(
                 bot_id="job-hunter",
@@ -719,9 +864,11 @@ Goal: {goal}"""
                 swarm_run_id=run_id,
             )
             stage4_lines: list[str] = [
+                f"- Mode: {mode}",
                 f"- Newly Submitted & Logged: {len(submitted_records)}",
-                f"- Skipped (Closed / Already Applied): {len(skipped_records)}",
-                f"- External ATS Processed: {len(external_queue) if not paused_for_login else 0}",
+                f"- Staged Tier B 1-Tap Links: {len(staged_tier_b)}",
+                f"- Skipped (Closed / Already Applied / Mode): {len(skipped_records)}",
+                f"- External ATS Processed: {len(external_queue) if (not paused_for_login and mode != 'linkedin') else 0}",
             ]
             for rec in submitted_records:
                 await self.runner.tools.execute(
@@ -737,6 +884,24 @@ Goal: {goal}"""
                     jh_ctx4,
                 )
                 stage4_lines.append(f"  - Logged: {rec['company']} — {rec['role']} ({rec['url']})")
+            for st in staged_tier_b:
+                st_comp = (st.get("company") or "").strip()
+                st_url = (st.get("url") or "").strip()
+                comp_low = st_comp.lower()
+                if not st_comp or not st_url or comp_low in ("(unknown)", "unknown", "n/a", "tbd") or st_comp.startswith("["):
+                    continue
+                await self.runner.tools.execute(
+                    "job_hunt_routine",
+                    {
+                        "action": "classify_url",
+                        "company": st_comp,
+                        "role": st.get("role") or "(see listing)",
+                        "url": st_url,
+                        "stage": True,
+                    },
+                    jh_ctx4,
+                )
+                stage4_lines.append(f"  - Staged Tier B: {st_comp} — {st.get('role')} ({st_url})")
             for sk in skipped_records:
                 stage4_lines.append(f"  - Skipped: {sk}")
             try:
@@ -766,12 +931,13 @@ Goal: {goal}"""
             synth_prompt = (
                 f"Produce ONE concise, mobile-friendly Markdown executive summary for Dr. Timothy Tok.\n"
                 f"Trigger: {goal}\n"
+                f"Mode: {mode}\n"
                 "Include:\n"
                 "- Gmail dedup & filter counts from Stage 1\n"
                 "- Exact per-role status from Stage 2 (Easy Apply) and Stage 3 (External ATS): submitted, ready_to_submit, needs_required_fields, external_login_required, external_opened, closed, already_applied, excluded_employer, extracted_only\n"
                 "- NEVER write 'Login/CAPTCHA encountered' unless Stage 2/3 literally contains 'HUMAN_ACTION_REQUIRED'\n"
-                "- Tracker counts from Stage 4\n"
-                "- Markdown table of shortlisted roles with exact Company, Role, Stage/Status, and exact LinkedIn / External URLs copied verbatim\n"
+                "- Tracker counts from Stage 4 (including newly submitted & staged Tier B 1-tap links)\n"
+                "- Markdown table with columns: Track | Company | Role | Portal Tier | Status | Direct 1-Tap URL (copied verbatim)\n"
                 "- The exact Google Drive Resume PDF link from Stage 1\n"
                 "Do NOT invent any roles, companies, statuses, or URLs.\n\n"
                 f"## Stage 1 (Triage)\n{s1_out[:3000]}\n\n"
@@ -787,7 +953,6 @@ Goal: {goal}"""
                     ],
                     tools=[],
                     policy="local",
-                    gemini_tier="flash",
                 )
                 summary = (llm_resp.text or "").strip() or f"{s1_out}\n\n{s2_text}\n\n{s3_text}\n\n{s4_text}"
                 model_used = llm_resp.model_used or "local"
@@ -829,6 +994,7 @@ Goal: {goal}"""
                     await self._completion_cb(full_run)
         finally:
             self._active_tasks.pop(run_id, None)
+
 
     async def start_local_swarm(
         self,
@@ -1212,3 +1378,908 @@ Goal: {goal}"""
                     await self._completion_cb(full_run)
         finally:
             self._active_tasks.pop(run_id, None)
+
+    # ── DAG Workflow CRUD, Templates & n8n Import/Export ──────────────────
+
+    async def ensure_builtin_templates(self) -> None:
+        """Seed editable starter DAG templates into swarm_workflows if missing."""
+        now = utc_now()
+        for tpl in BUILTIN_DAG_TEMPLATES:
+            nodes, edges = validate_dag(tpl["nodes"], tpl["edges"], auto_layout_missing=True)
+            await self.db.execute(
+                """
+                INSERT OR IGNORE INTO swarm_workflows
+                    (id, name, description, coordinator_bot_id, nodes_json, edges_json, is_template, source_format, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                (
+                    tpl["id"],
+                    tpl["name"],
+                    tpl.get("description", ""),
+                    tpl.get("coordinator_bot_id", "optimus"),
+                    json.dumps(nodes),
+                    json.dumps(edges),
+                    tpl.get("source_format", "autobots"),
+                    now,
+                    now,
+                ),
+            )
+
+    async def _hydrate_workflow(self, row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            nodes = json.loads(row.get("nodes_json") or "[]")
+        except Exception:
+            nodes = []
+        try:
+            edges = json.loads(row.get("edges_json") or "[]")
+        except Exception:
+            edges = []
+        schedules = await self.db.fetchall(
+            "SELECT * FROM cron_jobs WHERE target_type = 'swarm_workflow' AND workflow_id = ? ORDER BY created_at DESC",
+            (row["id"],),
+        )
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "description": row.get("description") or "",
+            "coordinator_bot_id": row.get("coordinator_bot_id") or "optimus",
+            "nodes": nodes,
+            "edges": edges,
+            "is_template": bool(row.get("is_template")),
+            "source_format": row.get("source_format") or "autobots",
+            "schedules": schedules,
+            "created_at": row.get("created_at") or "",
+            "updated_at": row.get("updated_at") or "",
+        }
+
+    async def list_workflows(self) -> list[dict[str, Any]]:
+        rows = await self.db.fetchall(
+            "SELECT * FROM swarm_workflows ORDER BY is_template ASC, updated_at DESC"
+        )
+        return [await self._hydrate_workflow(r) for r in rows]
+
+    async def get_workflow(self, workflow_id: str) -> dict[str, Any] | None:
+        row = await self.db.fetchone(
+            "SELECT * FROM swarm_workflows WHERE id = ?", (workflow_id,)
+        )
+        if not row:
+            return None
+        return await self._hydrate_workflow(row)
+
+    async def create_workflow(
+        self,
+        name: str,
+        description: str = "",
+        coordinator_bot_id: str = "optimus",
+        nodes: list[dict[str, Any]] | None = None,
+        edges: list[dict[str, Any]] | None = None,
+        is_template: int = 0,
+        source_format: str = "autobots",
+    ) -> dict[str, Any]:
+        default_nodes = nodes if nodes is not None else [
+            {
+                "id": "trigger",
+                "label": "Start Trigger",
+                "type": "trigger",
+                "bot_id": coordinator_bot_id or "optimus",
+                "instruction": "{{goal}}",
+                "position": {"x": 60, "y": 140},
+            },
+            {
+                "id": "step_1",
+                "label": "Step 1: Agent Task",
+                "type": "agent",
+                "bot_id": coordinator_bot_id or "optimus",
+                "instruction": "Handle the workflow goal: {{goal}}",
+                "position": {"x": 350, "y": 140},
+            },
+        ]
+        default_edges = edges if edges is not None else (
+            [{"id": "edge_1", "source": "trigger", "target": "step_1", "condition": ""}]
+            if nodes is None
+            else []
+        )
+        norm_nodes, norm_edges = validate_dag(default_nodes, default_edges, auto_layout_missing=True)
+        wf_id = new_id("wf")
+        now = utc_now()
+        await self.db.execute(
+            """
+            INSERT INTO swarm_workflows
+                (id, name, description, coordinator_bot_id, nodes_json, edges_json, is_template, source_format, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                wf_id,
+                (name or "Untitled Workflow").strip(),
+                (description or "").strip(),
+                (coordinator_bot_id or "optimus").strip() or "optimus",
+                json.dumps(norm_nodes),
+                json.dumps(norm_edges),
+                1 if is_template else 0,
+                (source_format or "autobots").strip(),
+                now,
+                now,
+            ),
+        )
+        await self.ws_hub.broadcast("swarm_workflow_updated", {"workflow_id": wf_id})
+        wf = await self.get_workflow(wf_id)
+        return wf  # type: ignore[return-value]
+
+    async def update_workflow(
+        self,
+        workflow_id: str,
+        patch: dict[str, Any],
+    ) -> dict[str, Any]:
+        existing = await self.get_workflow(workflow_id)
+        if not existing:
+            raise KeyError(f"Swarm workflow '{workflow_id}' not found.")
+        name = str(patch.get("name") if patch.get("name") is not None else existing["name"]).strip()
+        description = str(
+            patch.get("description") if patch.get("description") is not None else existing["description"]
+        ).strip()
+        coord = str(
+            patch.get("coordinator_bot_id")
+            if patch.get("coordinator_bot_id") is not None
+            else existing["coordinator_bot_id"]
+        ).strip() or "optimus"
+        nodes_in = patch.get("nodes") if patch.get("nodes") is not None else existing["nodes"]
+        edges_in = patch.get("edges") if patch.get("edges") is not None else existing["edges"]
+        norm_nodes, norm_edges = validate_dag(nodes_in, edges_in, auto_layout_missing=False)
+        await self.db.execute(
+            """
+            UPDATE swarm_workflows
+            SET name = ?, description = ?, coordinator_bot_id = ?, nodes_json = ?, edges_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (name, description, coord, json.dumps(norm_nodes), json.dumps(norm_edges), utc_now(), workflow_id),
+        )
+        await self.ws_hub.broadcast("swarm_workflow_updated", {"workflow_id": workflow_id})
+        wf = await self.get_workflow(workflow_id)
+        return wf  # type: ignore[return-value]
+
+    async def duplicate_workflow(
+        self,
+        workflow_id: str,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        existing = await self.get_workflow(workflow_id)
+        if not existing:
+            raise KeyError(f"Swarm workflow '{workflow_id}' not found.")
+        new_name = (name or f"{existing['name']} (Copy)").strip()
+        return await self.create_workflow(
+            name=new_name,
+            description=existing["description"],
+            coordinator_bot_id=existing["coordinator_bot_id"],
+            nodes=existing["nodes"],
+            edges=existing["edges"],
+            is_template=0,
+            source_format=existing.get("source_format") or "autobots",
+        )
+
+    async def reset_template(self, workflow_id: str) -> dict[str, Any]:
+        tpl = next((t for t in BUILTIN_DAG_TEMPLATES if t["id"] == workflow_id), None)
+        if not tpl:
+            raise KeyError(f"Built-in template '{workflow_id}' not found.")
+        norm_nodes, norm_edges = validate_dag(tpl["nodes"], tpl["edges"], auto_layout_missing=True)
+        now = utc_now()
+        existing = await self.db.fetchone("SELECT id FROM swarm_workflows WHERE id = ?", (workflow_id,))
+        if existing:
+            await self.db.execute(
+                """
+                UPDATE swarm_workflows
+                SET name = ?, description = ?, coordinator_bot_id = ?, nodes_json = ?, edges_json = ?,
+                    is_template = 1, source_format = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    tpl["name"],
+                    tpl.get("description", ""),
+                    tpl.get("coordinator_bot_id", "optimus"),
+                    json.dumps(norm_nodes),
+                    json.dumps(norm_edges),
+                    tpl.get("source_format", "autobots"),
+                    now,
+                    workflow_id,
+                ),
+            )
+        else:
+            await self.db.execute(
+                """
+                INSERT INTO swarm_workflows
+                    (id, name, description, coordinator_bot_id, nodes_json, edges_json, is_template, source_format, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                (
+                    tpl["id"],
+                    tpl["name"],
+                    tpl.get("description", ""),
+                    tpl.get("coordinator_bot_id", "optimus"),
+                    json.dumps(norm_nodes),
+                    json.dumps(norm_edges),
+                    tpl.get("source_format", "autobots"),
+                    now,
+                    now,
+                ),
+            )
+        await self.ws_hub.broadcast("swarm_workflow_updated", {"workflow_id": workflow_id})
+        wf = await self.get_workflow(workflow_id)
+        return wf  # type: ignore[return-value]
+
+    async def delete_workflow(self, workflow_id: str) -> None:
+        await self.db.execute(
+            "DELETE FROM cron_jobs WHERE target_type = 'swarm_workflow' AND workflow_id = ?",
+            (workflow_id,),
+        )
+        await self.db.execute("DELETE FROM swarm_workflows WHERE id = ?", (workflow_id,))
+        await self.ws_hub.broadcast("swarm_workflow_updated", {"workflow_id": workflow_id, "deleted": True})
+
+    async def import_n8n(
+        self,
+        payload: dict[str, Any],
+        default_bot_id: str = "optimus",
+        save: bool = True,
+    ) -> dict[str, Any]:
+        converted = import_n8n_workflow(payload, default_bot_id=default_bot_id)
+        result: dict[str, Any] = {
+            **converted,
+            "workflow": None,
+        }
+        if save:
+            wf = await self.create_workflow(
+                name=converted["name"],
+                description=converted["description"],
+                coordinator_bot_id=converted["coordinator_bot_id"],
+                nodes=converted["nodes"],
+                edges=converted["edges"],
+                is_template=0,
+                source_format="n8n",
+            )
+            result["workflow"] = wf
+        return result
+
+    async def export_n8n(self, workflow_id: str) -> dict[str, Any]:
+        wf = await self.get_workflow(workflow_id)
+        if not wf:
+            raise KeyError(f"Swarm workflow '{workflow_id}' not found.")
+        return export_n8n_workflow(wf)
+
+    # ── DAG Execution Engine ──────────────────────────────────────────────
+
+    async def start_dag_workflow(
+        self,
+        workflow_id: str | None = None,
+        goal: str = "",
+        nodes: list[dict[str, Any]] | None = None,
+        edges: list[dict[str, Any]] | None = None,
+        coordinator_bot_id: str = "optimus",
+        source_channel: str = "web",
+        source_chat_id: str = "",
+    ) -> dict[str, Any]:
+        wf_name = "Ad-hoc DAG Workflow"
+        if workflow_id:
+            wf = await self.get_workflow(workflow_id)
+            if not wf:
+                raise KeyError(f"Swarm workflow '{workflow_id}' not found.")
+            wf_name = wf["name"]
+            if nodes is None:
+                nodes = wf["nodes"]
+            if edges is None:
+                edges = wf["edges"]
+            if not coordinator_bot_id or coordinator_bot_id == "optimus":
+                coordinator_bot_id = wf.get("coordinator_bot_id") or coordinator_bot_id
+
+        norm_nodes, norm_edges = validate_dag(nodes, edges, auto_layout_missing=True)
+        clean_goal = (goal or wf_name).strip()
+        run_id = new_id("swarm")
+        now = utc_now()
+        dag_snapshot = {"nodes": norm_nodes, "edges": norm_edges}
+
+        await self.db.execute(
+            """
+            INSERT INTO swarm_runs (
+                id, goal, coordinator_bot_id, status, max_steps, max_workers,
+                final_summary, source_channel, source_chat_id, workflow_id, dag_json,
+                created_at, completed_at
+            )
+            VALUES (?, ?, ?, 'running', ?, ?, '', ?, ?, ?, ?, ?, '')
+            """,
+            (
+                run_id,
+                clean_goal,
+                coordinator_bot_id,
+                len(norm_nodes),
+                min(4, max(1, len(norm_nodes))),
+                source_channel,
+                source_chat_id,
+                workflow_id or "",
+                json.dumps(dag_snapshot),
+                now,
+            ),
+        )
+
+        incoming_map: dict[str, list[str]] = {n["id"]: [] for n in norm_nodes}
+        for e in norm_edges:
+            if e["source"] not in incoming_map[e["target"]]:
+                incoming_map[e["target"]].append(e["source"])
+
+        for n in norm_nodes:
+            tid = new_id("stask")
+            await self.db.execute(
+                """
+                INSERT INTO swarm_tasks (
+                    id, run_id, worker_bot_id, role, instruction, status, result, model_used,
+                    node_id, depends_on_json, step_type, tool_name, tool_args_json,
+                    model_policy, condition_expr, position_x, position_y,
+                    created_at, completed_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'pending', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+                """,
+                (
+                    tid,
+                    run_id,
+                    n["bot_id"],
+                    n["label"],
+                    n["instruction"],
+                    n["id"],
+                    json.dumps(incoming_map[n["id"]]),
+                    n["type"],
+                    n["tool_name"],
+                    json.dumps(n["tool_args"]),
+                    n["model_policy"],
+                    n["condition_expr"],
+                    float(n["position"]["x"]),
+                    float(n["position"]["y"]),
+                    now,
+                ),
+            )
+
+        await self._post_board(
+            run_id,
+            "system",
+            "launch",
+            f"DAG Workflow **{wf_name}** launched via {source_channel} ({len(norm_nodes)} nodes, {len(norm_edges)} edges).\nGoal: {clean_goal}",
+        )
+        await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "running"})
+
+        task = asyncio.create_task(
+            self._execute_dag_run(run_id, clean_goal, coordinator_bot_id, norm_nodes, norm_edges)
+        )
+        self._active_tasks[run_id] = task
+        run_obj = await self.get_run(run_id)
+        if self._start_cb is not None and run_obj:
+            await self._start_cb(run_obj)
+        return run_obj  # type: ignore[return-value]
+
+    async def _execute_dag_run(
+        self,
+        run_id: str,
+        goal: str,
+        coordinator_id: str,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        start_from_node_id: str | None = None,
+    ) -> None:
+        node_by_id = {n["id"]: n for n in nodes}
+        incoming_edges: dict[str, list[dict[str, Any]]] = {n["id"]: [] for n in nodes}
+        outgoing_edges: dict[str, list[dict[str, Any]]] = {n["id"]: [] for n in nodes}
+        for e in edges:
+            incoming_edges[e["target"]].append(e)
+            outgoing_edges[e["source"]].append(e)
+
+        existing_tasks = await self.db.fetchall(
+            "SELECT * FROM swarm_tasks WHERE run_id = ?", (run_id,)
+        )
+        task_by_node: dict[str, dict[str, Any]] = {}
+        for t in existing_tasks:
+            key = t.get("node_id") or t["id"]
+            task_by_node[key] = t
+
+        rerun_set: set[str] | None = None
+        if start_from_node_id:
+            rerun_set = downstream_nodes(start_from_node_id, nodes, edges)
+
+        node_states: dict[str, str] = {}
+        node_outputs: dict[str, str] = {}
+        condition_results: dict[str, bool] = {}
+
+        for n in nodes:
+            nid = n["id"]
+            t_row = task_by_node.get(nid)
+            if rerun_set is not None and nid not in rerun_set and t_row:
+                st = str(t_row.get("status") or "completed")
+                res_txt = str(t_row.get("result") or "")
+                node_states[nid] = st
+                node_outputs[nid] = res_txt
+                if n["type"] == "condition" and st == "completed":
+                    condition_results[nid] = res_txt.strip().upper().startswith("TRUE")
+            else:
+                node_states[nid] = "pending"
+                node_outputs[nid] = ""
+
+        sem = asyncio.Semaphore(3)
+        running_tasks: dict[str, asyncio.Task[None]] = {}
+        terminal_states = {"completed", "failed", "skipped", "stopped"}
+
+        def _build_template_ctx(nid: str) -> tuple[dict[str, str], str]:
+            inc = incoming_edges[nid]
+            upstream_parts: list[str] = []
+            prev_text = ""
+            for e in inc:
+                src = e["source"]
+                if node_states.get(src) != "completed":
+                    continue
+                if e.get("condition") and node_by_id[src]["type"] == "condition":
+                    if condition_results.get(src) != (e["condition"] == "true"):
+                        continue
+                out_txt = node_outputs.get(src, "")
+                if out_txt:
+                    prev_text = out_txt
+                    src_label = node_by_id[src]["label"]
+                    upstream_parts.append(f"### {src_label} (`{src}`)\n{out_txt}")
+            all_outputs = "\n\n---\n\n".join(upstream_parts)
+            ctx_map: dict[str, str] = {
+                "goal": goal,
+                "input": goal,
+                "prev": prev_text,
+                "all_outputs": all_outputs,
+            }
+            for other_id, other_out in node_outputs.items():
+                ctx_map[f"node.{other_id}"] = other_out
+                ctx_map[other_id] = other_out
+            return ctx_map, all_outputs
+
+        async def _mark_skipped(nid: str, reason: str) -> None:
+            node_states[nid] = "skipped"
+            node_outputs[nid] = ""
+            t_row = task_by_node.get(nid)
+            if t_row:
+                await self.db.execute(
+                    "UPDATE swarm_tasks SET status = 'skipped', result = ?, model_used = '', completed_at = ? WHERE id = ?",
+                    (reason, utc_now(), t_row["id"]),
+                )
+                await self.ws_hub.broadcast(
+                    "swarm_task_updated",
+                    {"run_id": run_id, "task_id": t_row["id"], "node_id": nid, "status": "skipped"},
+                )
+
+        async def _run_node(nid: str) -> None:
+            n = node_by_id[nid]
+            t_row = task_by_node.get(nid)
+            tid = t_row["id"] if t_row else ""
+            # Always prefer persisted task edits if present
+            bot_id = (t_row.get("worker_bot_id") if t_row else None) or n["bot_id"] or coordinator_id
+            label = (t_row.get("role") if t_row else None) or n["label"]
+            step_type = (t_row.get("step_type") if t_row else None) or n["type"]
+            instruction = (t_row.get("instruction") if t_row and t_row.get("instruction") is not None else n["instruction"]) or ""
+            tool_name = (t_row.get("tool_name") if t_row else None) or n.get("tool_name") or ""
+            tool_args = n.get("tool_args") or {}
+            if t_row and t_row.get("tool_args_json"):
+                try:
+                    parsed_args = json.loads(t_row["tool_args_json"])
+                    if isinstance(parsed_args, dict):
+                        tool_args = parsed_args
+                except Exception:
+                    pass
+            model_policy = (t_row.get("model_policy") if t_row else None)
+            if model_policy is None:
+                model_policy = n.get("model_policy") or ""
+            cond_expr = (t_row.get("condition_expr") if t_row else None)
+            if cond_expr is None:
+                cond_expr = n.get("condition_expr") or ""
+
+            async with sem:
+                node_states[nid] = "running"
+                if tid:
+                    await self.db.execute(
+                        "UPDATE swarm_tasks SET status = 'running' WHERE id = ?", (tid,)
+                    )
+                    await self.ws_hub.broadcast(
+                        "swarm_task_updated",
+                        {"run_id": run_id, "task_id": tid, "node_id": nid, "status": "running"},
+                    )
+                ctx_map, upstream_bundle = _build_template_ctx(nid)
+                prev_for_cond = ctx_map.get("prev") or upstream_bundle or goal
+
+                try:
+                    if step_type == "trigger":
+                        out_text = render_template(instruction, ctx_map) if instruction else goal
+                        if not str(out_text).strip():
+                            out_text = goal or "Triggered"
+                        model_used = "trigger"
+                        status = "completed"
+                    elif step_type == "condition":
+                        passed = evaluate_condition(cond_expr, prev_for_cond)
+                        condition_results[nid] = passed
+                        out_text = f"{'TRUE' if passed else 'FALSE'} (expr: {cond_expr or 'not_empty'})"
+                        model_used = "condition"
+                        status = "completed"
+                    elif step_type == "tool":
+                        if not tool_name:
+                            raise ValueError(f"Tool node '{label}' has no tool_name configured.")
+                        rendered_args = render_template(tool_args, ctx_map)
+                        bot_obj = self.bots.get_bot(bot_id)
+                        sandbox_dir = (
+                            Path(bot_obj["sandbox_dir"])
+                            if bot_obj and bot_obj.get("sandbox_dir")
+                            else (self.runner.cfg_mgr.home / "bots" / bot_id / "workspace")
+                        )
+                        sandbox_dir.mkdir(parents=True, exist_ok=True)
+                        t_ctx = ToolExecutionContext(
+                            bot_id=bot_id,
+                            session_id=f"{run_id}:{nid}",
+                            sandbox_dir=sandbox_dir,
+                            swarm_run_id=run_id,
+                        )
+                        t_status, t_out = await self.runner.tools.execute(
+                            tool_name, rendered_args, t_ctx
+                        )
+                        out_text = str(t_out or "")
+                        model_used = f"tool:{tool_name}"
+                        status = "completed" if t_status == "ok" else "failed"
+                    else:
+                        # agent or merge
+                        rendered_instr = str(render_template(instruction, ctx_map) or goal).strip()
+                        has_inline_ref = any(
+                            tok in instruction for tok in ("{{prev}}", "{{node.", "{{all_outputs}}", ".output}}")
+                        )
+                        if upstream_bundle and not has_inline_ref:
+                            prompt = (
+                                f"[SWARM DAG GOAL: {goal}]\n"
+                                f"Step: {label}\n\n"
+                                f"{rendered_instr}\n\n"
+                                f"## Upstream Step Outputs\n{upstream_bundle}"
+                            )
+                        else:
+                            prompt = (
+                                f"[SWARM DAG GOAL: {goal}]\n"
+                                f"Step: {label}\n\n"
+                                f"{rendered_instr}"
+                            )
+                        res = await self.runner.run_turn(
+                            bot_id=bot_id,
+                            user_message=prompt,
+                            channel="swarm",
+                            external_ref=f"{run_id}:{nid}",
+                            swarm_run_id=run_id,
+                            policy_override=model_policy or None,
+                            max_iterations=int(n.get("max_iterations") or 6),
+                        )
+                        out_text = str(res.get("text") or "")
+                        model_used = str(res.get("model_used") or model_policy or "auto")
+                        status = "completed"
+
+                    node_states[nid] = status
+                    node_outputs[nid] = out_text
+                    if tid:
+                        await self.db.execute(
+                            "UPDATE swarm_tasks SET status = ?, result = ?, model_used = ?, completed_at = ? WHERE id = ?",
+                            (status, out_text, model_used, utc_now(), tid),
+                        )
+                        await self.ws_hub.broadcast(
+                            "swarm_task_updated",
+                            {"run_id": run_id, "task_id": tid, "node_id": nid, "status": status},
+                        )
+                    await self._post_board(
+                        run_id,
+                        bot_id,
+                        "result" if status == "completed" else "error",
+                        f"**{label}** ({model_used}):\n{out_text}",
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    err = f"Step failed: {exc}"
+                    node_states[nid] = "failed"
+                    node_outputs[nid] = err
+                    if tid:
+                        await self.db.execute(
+                            "UPDATE swarm_tasks SET status = 'failed', result = ?, completed_at = ? WHERE id = ?",
+                            (err, utc_now(), tid),
+                        )
+                        await self.ws_hub.broadcast(
+                            "swarm_task_updated",
+                            {"run_id": run_id, "task_id": tid, "node_id": nid, "status": "failed"},
+                        )
+                    await self._post_board(run_id, bot_id, "error", f"**{label}**: {err}")
+
+        try:
+            while True:
+                pending_ids = [nid for nid, st in node_states.items() if st == "pending"]
+                if not pending_ids and not running_tasks:
+                    break
+
+                progressed = False
+                for nid in list(pending_ids):
+                    inc = incoming_edges[nid]
+                    if any(node_states.get(e["source"]) not in terminal_states for e in inc):
+                        continue
+
+                    if not inc:
+                        running_tasks[nid] = asyncio.create_task(_run_node(nid))
+                        progressed = True
+                        continue
+
+                    active_inc: list[dict[str, Any]] = []
+                    non_cond_blocked = False
+                    for e in inc:
+                        src = e["source"]
+                        src_st = node_states.get(src)
+                        e_cond = e.get("condition") or ""
+                        if src_st == "completed":
+                            if not e_cond:
+                                active_inc.append(e)
+                            elif node_by_id[src]["type"] == "condition":
+                                if condition_results.get(src) == (e_cond == "true"):
+                                    active_inc.append(e)
+                            else:
+                                active_inc.append(e)
+                        elif not e_cond and node_by_id[nid]["type"] != "merge":
+                            non_cond_blocked = True
+
+                    if non_cond_blocked or not active_inc:
+                        await _mark_skipped(nid, "Skipped (upstream branch not taken or failed).")
+                        progressed = True
+                    else:
+                        running_tasks[nid] = asyncio.create_task(_run_node(nid))
+                        progressed = True
+
+                if running_tasks:
+                    done, _ = await asyncio.wait(
+                        list(running_tasks.values()),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    finished_keys = [k for k, v in running_tasks.items() if v in done]
+                    for k in finished_keys:
+                        t_done = running_tasks.pop(k)
+                        # Propagate cancellations cleanly
+                        if t_done.cancelled():
+                            raise asyncio.CancelledError()
+                        exc = t_done.exception()
+                        if exc is not None:
+                            node_states[k] = "failed"
+                elif not progressed:
+                    # Safety guard against unexpected deadlock
+                    for nid in pending_ids:
+                        await _mark_skipped(nid, "Skipped (unreachable in DAG).")
+                    break
+
+            any_failed = any(st == "failed" for st in node_states.values())
+            sink_ids = [n["id"] for n in nodes if not outgoing_edges[n["id"]] and node_states.get(n["id"]) == "completed"]
+            if not sink_ids:
+                sink_ids = [n["id"] for n in nodes if node_states.get(n["id"]) == "completed"]
+            summary_parts = [
+                f"### {node_by_id[sid]['label']}\n{node_outputs[sid]}"
+                if len(sink_ids) > 1
+                else node_outputs[sid]
+                for sid in sink_ids
+                if node_outputs.get(sid)
+            ]
+            summary = "\n\n---\n\n".join(summary_parts) or "DAG workflow finished with no output."
+            final_status = "failed" if any_failed else "completed"
+
+            await self.db.execute(
+                "UPDATE swarm_runs SET status = ?, final_summary = ?, completed_at = ? WHERE id = ?",
+                (final_status, summary, utc_now(), run_id),
+            )
+            await self._post_board(run_id, coordinator_id, "synthesis", summary)
+            await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": final_status})
+            if self._completion_cb is not None:
+                full_run = await self.get_run(run_id)
+                if full_run:
+                    await self._completion_cb(full_run)
+        except asyncio.CancelledError:
+            for rt in running_tasks.values():
+                if not rt.done():
+                    rt.cancel()
+            raise
+        except Exception as exc:
+            err_msg = f"DAG workflow failed: {exc}"
+            await self.db.execute(
+                "UPDATE swarm_runs SET status = 'failed', final_summary = ?, completed_at = ? WHERE id = ?",
+                (err_msg, utc_now(), run_id),
+            )
+            await self._post_board(run_id, "system", "error", err_msg)
+            await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "failed"})
+            if self._completion_cb is not None:
+                full_run = await self.get_run(run_id)
+                if full_run:
+                    await self._completion_cb(full_run)
+        finally:
+            self._active_tasks.pop(run_id, None)
+
+    # ── Step Edit & Partial Re-Run ────────────────────────────────────────
+
+    async def _ensure_run_dag_snapshot(
+        self, run: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        dag = run.get("dag")
+        if isinstance(dag, dict) and dag.get("nodes"):
+            return validate_dag(dag["nodes"], dag.get("edges") or [], auto_layout_missing=False)
+
+        tasks = run.get("tasks") or []
+        if not tasks:
+            raise ValueError("Swarm run has no tasks to snapshot into a DAG.")
+        nodes: list[dict[str, Any]] = []
+        for idx, t in enumerate(tasks):
+            nid = t.get("node_id") or t["id"]
+            if not t.get("node_id"):
+                await self.db.execute(
+                    "UPDATE swarm_tasks SET node_id = ? WHERE id = ?", (nid, t["id"])
+                )
+            nodes.append(
+                {
+                    "id": nid,
+                    "label": t.get("role") or f"Step {idx + 1}",
+                    "type": t.get("step_type") or "agent",
+                    "bot_id": t.get("worker_bot_id") or run.get("coordinator_bot_id") or "optimus",
+                    "instruction": t.get("instruction") or "",
+                    "tool_name": t.get("tool_name") or "",
+                    "tool_args": t.get("tool_args") or {},
+                    "model_policy": t.get("model_policy") or "",
+                    "condition_expr": t.get("condition_expr") or "",
+                    "position": {"x": 60.0 + (idx % 3) * 290.0, "y": 60.0 + (idx // 3) * 170.0},
+                }
+            )
+        norm_nodes, norm_edges = validate_dag(nodes, [], auto_layout_missing=False)
+        await self.db.execute(
+            "UPDATE swarm_runs SET dag_json = ? WHERE id = ?",
+            (json.dumps({"nodes": norm_nodes, "edges": norm_edges}), run["id"]),
+        )
+        return norm_nodes, norm_edges
+
+    async def update_run_task(
+        self,
+        run_id: str,
+        task_id: str,
+        patch: dict[str, Any],
+    ) -> dict[str, Any]:
+        run = await self.get_run(run_id)
+        if not run:
+            raise KeyError(f"Swarm run '{run_id}' not found.")
+        if run["status"] == "running":
+            raise ValueError("Cannot edit a step while the swarm run is still running. Stop it first.")
+
+        target_task = next((t for t in (run.get("tasks") or []) if t["id"] == task_id), None)
+        if not target_task:
+            raise KeyError(f"Task '{task_id}' not found in swarm run '{run_id}'.")
+
+        nodes, edges = await self._ensure_run_dag_snapshot(run)
+        node_id = target_task.get("node_id") or task_id
+
+        worker_bot_id = str(
+            patch.get("worker_bot_id")
+            if patch.get("worker_bot_id") is not None
+            else (patch.get("bot_id") if patch.get("bot_id") is not None else target_task.get("worker_bot_id"))
+        ).strip() or run.get("coordinator_bot_id") or "optimus"
+        role = str(
+            patch.get("role")
+            if patch.get("role") is not None
+            else (patch.get("label") if patch.get("label") is not None else target_task.get("role"))
+        ).strip()
+        instruction = str(
+            patch.get("instruction")
+            if patch.get("instruction") is not None
+            else target_task.get("instruction")
+        )
+        step_type = str(
+            patch.get("step_type")
+            if patch.get("step_type") is not None
+            else (patch.get("type") if patch.get("type") is not None else (target_task.get("step_type") or "agent"))
+        ).strip().lower()
+        if step_type not in VALID_NODE_TYPES:
+            raise ValueError(
+                f"Invalid step_type '{step_type}'. Expected one of: {sorted(VALID_NODE_TYPES)}"
+            )
+        tool_name = str(
+            patch.get("tool_name")
+            if patch.get("tool_name") is not None
+            else (target_task.get("tool_name") or "")
+        ).strip()
+        raw_args = patch.get("tool_args") if patch.get("tool_args") is not None else (target_task.get("tool_args") or {})
+        if isinstance(raw_args, str):
+            raw_args = json.loads(raw_args) if raw_args.strip() else {}
+        if not isinstance(raw_args, dict):
+            raise ValueError("tool_args must be a JSON object.")
+        model_policy = str(
+            patch.get("model_policy")
+            if patch.get("model_policy") is not None
+            else (target_task.get("model_policy") or "")
+        ).strip().lower()
+        condition_expr = str(
+            patch.get("condition_expr")
+            if patch.get("condition_expr") is not None
+            else (target_task.get("condition_expr") or "")
+        ).strip()
+
+        await self.db.execute(
+            """
+            UPDATE swarm_tasks
+            SET worker_bot_id = ?, role = ?, instruction = ?, step_type = ?,
+                tool_name = ?, tool_args_json = ?, model_policy = ?, condition_expr = ?,
+                node_id = ?
+            WHERE id = ? AND run_id = ?
+            """,
+            (
+                worker_bot_id,
+                role,
+                instruction,
+                step_type,
+                tool_name,
+                json.dumps(raw_args),
+                model_policy,
+                condition_expr,
+                node_id,
+                task_id,
+                run_id,
+            ),
+        )
+
+        # Sync matching node inside dag_json snapshot
+        for n in nodes:
+            if n["id"] == node_id:
+                n["bot_id"] = worker_bot_id
+                n["label"] = role
+                n["instruction"] = instruction
+                n["type"] = step_type
+                n["tool_name"] = tool_name
+                n["tool_args"] = raw_args
+                n["model_policy"] = model_policy
+                n["condition_expr"] = condition_expr
+                break
+        await self.db.execute(
+            "UPDATE swarm_runs SET dag_json = ? WHERE id = ?",
+            (json.dumps({"nodes": nodes, "edges": edges}), run_id),
+        )
+
+        await self._post_board(run_id, "system", "note", f"Edited step '{role}' (@{worker_bot_id}).")
+        await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": run["status"]})
+        return await self.get_run(run_id)  # type: ignore[return-value]
+
+    async def rerun_from_task(self, run_id: str, task_id: str) -> dict[str, Any]:
+        run = await self.get_run(run_id)
+        if not run:
+            raise KeyError(f"Swarm run '{run_id}' not found.")
+        if run["status"] == "running":
+            raise ValueError("Swarm run is already running. Stop it before re-running a step.")
+
+        target_task = next((t for t in (run.get("tasks") or []) if t["id"] == task_id), None)
+        if not target_task:
+            raise KeyError(f"Task '{task_id}' not found in swarm run '{run_id}'.")
+
+        nodes, edges = await self._ensure_run_dag_snapshot(run)
+        node_id = target_task.get("node_id") or task_id
+        rerun_set = downstream_nodes(node_id, nodes, edges)
+
+        for t in run.get("tasks") or []:
+            t_nid = t.get("node_id") or t["id"]
+            if t_nid in rerun_set:
+                await self.db.execute(
+                    "UPDATE swarm_tasks SET status = 'pending', result = '', model_used = '', completed_at = '' WHERE id = ?",
+                    (t["id"],),
+                )
+
+        await self.db.execute(
+            "UPDATE swarm_runs SET status = 'running', completed_at = '' WHERE id = ?",
+            (run_id,),
+        )
+        downstream_count = max(0, len(rerun_set) - 1)
+        await self._post_board(
+            run_id,
+            "system",
+            "note",
+            f"Re-running from step '{target_task['role']}' (+ {downstream_count} downstream step(s)).",
+        )
+        await self.ws_hub.broadcast("swarm_updated", {"run_id": run_id, "status": "running"})
+
+        task = asyncio.create_task(
+            self._execute_dag_run(
+                run_id,
+                run["goal"],
+                run["coordinator_bot_id"],
+                nodes,
+                edges,
+                start_from_node_id=node_id,
+            )
+        )
+        self._active_tasks[run_id] = task
+        return await self.get_run(run_id)  # type: ignore[return-value]

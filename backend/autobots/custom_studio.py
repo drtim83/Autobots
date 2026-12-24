@@ -32,7 +32,27 @@ RISKY_SKILL_PATTERNS = [
     (r"base64\s+-d", "Base64 decode instruction (review carefully)"),
 ]
 
-SENSITIVE_AST_MODULES = {"subprocess", "os", "socket", "shutil", "ctypes", "http", "urllib", "httpx"}
+SENSITIVE_AST_MODULES = {
+    "subprocess",
+    "os",
+    "socket",
+    "shutil",
+    "ctypes",
+    "http",
+    "urllib",
+    "httpx",
+    "requests",
+    "importlib",
+    "pty",
+    "builtins",
+    "webbrowser",
+    "ftplib",
+    "smtplib",
+    "telnetlib",
+}
+BLOCKED_AST_CALLS = {"eval", "exec", "compile", "__import__"}
+BLOCKED_AST_MODULES = {"ctypes", "pty"}
+BLOCKED_AST_ATTRS = {"__subclasses__", "__globals__", "__builtins__", "__code__", "__closure__"}
 
 
 def inspect_skill_security(raw_text: str) -> list[str]:
@@ -47,7 +67,9 @@ def inspect_python_tool_ast(source_code: str) -> dict[str, Any]:
     """Statically inspect a custom Python tool via AST before importing or saving."""
     tree = ast.parse(source_code)
     imports: set[str] = set()
-    calls: set[str] = set()
+    direct_calls: set[str] = set()
+    blocked_attr_calls: set[str] = set()
+    attrs: set[str] = set()
     top_names: set[str] = set()
 
     for node in ast.walk(tree):
@@ -56,11 +78,17 @@ def inspect_python_tool_ast(source_code: str) -> dict[str, Any]:
                 imports.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.module:
             imports.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Attribute):
+            attrs.add(node.attr)
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
-                calls.add(node.func.id)
+                direct_calls.add(node.func.id)
             elif isinstance(node.func, ast.Attribute):
-                calls.add(node.func.attr)
+                if node.func.attr in BLOCKED_AST_CALLS and (
+                    node.func.attr == "__import__"
+                    or (isinstance(node.func.value, ast.Name) and node.func.value.id in ("builtins", "__builtins__"))
+                ):
+                    blocked_attr_calls.add(node.func.attr)
 
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -71,18 +99,35 @@ def inspect_python_tool_ast(source_code: str) -> dict[str, Any]:
             top_names.add(node.name)
 
     warnings: list[str] = []
+    blocked_reasons: list[str] = []
     risky_mods = sorted(imports & SENSITIVE_AST_MODULES)
     if risky_mods:
         warnings.append(f"Imports system/network modules: {', '.join(risky_mods)}")
-    if "eval" in calls or "exec" in calls:
-        warnings.append("Uses dynamic eval/exec")
+    blocked_calls = sorted((direct_calls & BLOCKED_AST_CALLS) | blocked_attr_calls)
+    if blocked_calls:
+        msg = f"Blocked dynamic execution call: {', '.join(blocked_calls)}"
+        blocked_reasons.append(msg)
+        warnings.append(msg)
+    blocked_mods = sorted(imports & BLOCKED_AST_MODULES)
+    if blocked_mods:
+        msg = f"Blocked unsafe system module: {', '.join(blocked_mods)}"
+        blocked_reasons.append(msg)
+        warnings.append(msg)
+    blocked_attrs = sorted(attrs & BLOCKED_AST_ATTRS)
+    if blocked_attrs:
+        msg = f"Blocked unsafe dunder attribute access: {', '.join(blocked_attrs)}"
+        blocked_reasons.append(msg)
+        warnings.append(msg)
 
     has_spec = "TOOL_SPEC" in top_names
     has_run = "run" in top_names
     return {
         "valid": has_spec and has_run,
+        "safe_to_execute": has_spec and has_run and not blocked_reasons,
         "has_tool_spec": has_spec,
         "has_run_fn": has_run,
+        "has_sensitive_imports": bool(risky_mods),
+        "blocked_reasons": blocked_reasons,
         "imports": sorted(imports),
         "warnings": warnings,
     }
@@ -145,20 +190,86 @@ def run(args: dict, ctx: dict) -> str:
     elif template_kind == "http":
         url_tpl = http_url.strip() or "https://httpbin.org/get"
         method = http_method.upper() if http_method.upper() in ("GET", "POST", "PUT", "DELETE") else "GET"
-        body = f'''import json
+        body = f'''import ipaddress
+import json
+import socket
 import ssl
+import urllib.parse
 import certifi
 import httpx
 
+def _is_blocked_ip(ip_obj):
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+def _validate_public_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise PermissionError("URL must start with http:// or https://")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise PermissionError("URL is missing a valid hostname.")
+    if (
+        host in ("localhost", "localhost.localdomain", "metadata.google.internal")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        raise PermissionError(f"Blocked SSRF target hostname: {{host}}")
+    try:
+        ip_lit = ipaddress.ip_address(host)
+    except ValueError:
+        ip_lit = None
+    if ip_lit is not None:
+        if _is_blocked_ip(ip_lit):
+            raise PermissionError(f"Blocked SSRF target IP address: {{host}}")
+        return url
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return url
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_blocked_ip(ip_obj):
+            raise PermissionError(f"Blocked SSRF target '{{host}}' resolving to non-public IP {{raw_ip}}")
+    return url
+
 def run(args: dict, ctx: dict) -> str:
     url = {url_tpl!r}.format(**args)
+    _validate_public_http_url(url)
     method = {method!r}
     ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-    with httpx.Client(timeout=20.0, verify=ssl_ctx) as client:
-        if method == "GET":
-            resp = client.get(url, params=args)
-        else:
-            resp = client.request(method, url, json=args)
+    current_url = url
+    with httpx.Client(timeout=20.0, follow_redirects=False, verify=ssl_ctx) as client:
+        resp = None
+        for _ in range(6):
+            if method == "GET":
+                resp = client.get(current_url, params=args)
+            else:
+                resp = client.request(method, current_url, json=args)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location") or ""
+                if not loc:
+                    break
+                next_url = urllib.parse.urljoin(current_url, loc)
+                _validate_public_http_url(next_url)
+                current_url = next_url
+                continue
+            break
+        assert resp is not None
         resp.raise_for_status()
         return resp.text[:8000]
 '''
@@ -241,6 +352,8 @@ class CustomStudioManager:
         audit = inspect_python_tool_ast(source_code)
         if not audit["valid"]:
             raise ValueError("Custom tool .py must define both TOOL_SPEC dict and run(args, ctx) function.")
+        if audit["blocked_reasons"]:
+            raise ValueError("Blocked unsafe custom tool code: " + "; ".join(audit["blocked_reasons"]))
         clean = re.sub(r"[^a-z0-9_]+", "_", tool_name.strip().lower()).strip("_") or "custom_tool"
         dest = self.cfg_mgr.custom_dir / "tools" / f"{clean}.py"
         dest.write_text(source_code, encoding="utf-8")
@@ -313,6 +426,12 @@ Idea: {idea}"""
             return {
                 "ok": False,
                 "error": "Tool code must define TOOL_SPEC and run(args, ctx).",
+                "audit": audit,
+            }
+        if audit["blocked_reasons"]:
+            return {
+                "ok": False,
+                "error": "Blocked unsafe custom tool code: " + "; ".join(audit["blocked_reasons"]),
                 "audit": audit,
             }
         with tempfile.TemporaryDirectory(prefix="autobots_dryrun_") as tmpdir:

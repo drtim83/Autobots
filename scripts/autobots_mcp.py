@@ -30,12 +30,27 @@ BRIDGE_URL = os.environ.get("AUTOBOTS_BROWSER_BRIDGE_URL", "http://127.0.0.1:878
 LLM_URL = os.environ.get("AUTOBOTS_LOCAL_LLM_URL", "http://127.0.0.1:8080").rstrip("/")
 EMBED_URL = os.environ.get("AUTOBOTS_EMBED_URL", "http://127.0.0.1:8081").rstrip("/")
 VM_API_LOCAL_URL = os.environ.get("AUTOBOTS_API_URL", "http://127.0.0.1:8787").rstrip("/")
+_raw_strict_hk = os.environ.get("AUTOBOTS_SSH_STRICT_HOST_KEY", "accept-new").strip().lower()
+SSH_STRICT_HOST_KEY = _raw_strict_hk if _raw_strict_hk in {"yes", "accept-new", "ask"} else "accept-new"
 
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "autobots-local", "version": "1.0.0"}
 
 SENSITIVE_TOKENS = (".env", "token", "secret", "key", "cred", "pass")
+SENSITIVE_DIRS = {".ssh", ".aws", ".oci", ".gnupg"}
+SENSITIVE_AUTOBOTS_FILES = {
+    ".env",
+    "mac_bridge.token",
+    "google_token.json",
+    "google_client_secret.json",
+    "ms_tokens.json",
+    "ms_client_config.json",
+    "relay.json",
+    "autobots.db",
+    "autobots.db-wal",
+    "autobots.db-shm",
+}
 DEFAULT_FALLBACK_MODEL = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 
 
@@ -203,7 +218,7 @@ async def _run_ssh_python(script: str, stdin_payload: dict[str, Any] | None = No
     cmd.extend([
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"StrictHostKeyChecking={SSH_STRICT_HOST_KEY}",
         f"{vm_user}@{vm_host}",
         "/home/azureuser/.autobots/.venv/bin/python -c "
         + "\"import base64;exec(base64.b64decode('"
@@ -336,6 +351,18 @@ def _ocr_pdf_file(path: Path, max_pages: int = 30, dpi: int = 180) -> str:
 def _extract_local_file(path_str: str, max_chars: int = 60000) -> tuple[str, str]:
     target = Path(path_str).expanduser().resolve()
     name_low = target.name.lower()
+    parts_low = {p.lower() for p in target.parts}
+    if parts_low & SENSITIVE_DIRS:
+        raise PermissionError(f"Blocked access to sensitive directory in path '{target}'.")
+    if name_low in SENSITIVE_AUTOBOTS_FILES:
+        try:
+            home_res = AUTOBOTS_HOME.expanduser().resolve()
+            if home_res in target.parents or target == home_res:
+                raise PermissionError(f"Blocked sensitive Autobots file '{target.name}'.")
+        except PermissionError:
+            raise
+        except OSError:
+            pass
     if any(tok in name_low for tok in SENSITIVE_TOKENS):
         raise PermissionError(f"Blocked sensitive filename '{target.name}'.")
     if not target.is_file():
